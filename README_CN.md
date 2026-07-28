@@ -26,6 +26,10 @@ discord-cli 通过 Discord HTTP API 访问你本机登录态里的 **user token*
 ## 功能特性
 
 - 基于 SQLite 的本地消息缓存，支持 history、sync、search、export 和 analytics
+- 无损保存 Discord Message Object，包括 embeds、回复关系、components、reactions 与附件元数据
+- 可选下载附件，并保存实际字节数与 SHA-256
+- 发现 Forum 帖子并串行同步 public thread
+- 原子生成 raw JSONL、分析 CSV、embed/link/reaction 派生表和 manifest
 - `discord dc sync-all` 会直接从 API 发现可访问的文字频道，空库也能冷启动
 - 查询命令支持 `--json`，方便脚本和 AI agent 调用
 - `timeline --json` 提供机器可读的活跃度数据
@@ -102,10 +106,13 @@ discord timeline --by hour --json
 |------|------|
 | `dc guilds [--json]` | 列出已加入的 guild |
 | `dc channels GUILD [--json]` | 列出 guild 下的文字频道 |
-| `dc history CHANNEL [-n 1000] [--before MESSAGE_ID]` | 拉取单个频道历史消息，可从已知消息边界之前继续 |
+| `dc history CHANNEL [-n 1000] [--before MESSAGE_ID] [--attachments-dir DIR]` | 无损保存一段有界历史消息 |
+| `dc history CHANNEL --all [--refresh] [--attachments-dir DIR]` | 不设总条数上限，逐页到达历史端后再同步到当前端 |
 | `dc sync CHANNEL [-n 5000]` | 增量同步单个频道 |
 | `dc sync-all [-n 5000]` | 自动发现并同步可访问的文字频道 |
 | `dc tail CHANNEL [--once]` | 像 `tail -f` 一样轮询新消息 |
+| `dc forum-posts FORUM [--json]` | 发现 active 和全部 archived public Forum threads，不写 SQLite |
+| `dc forum-sync FORUM [--attachments-dir DIR] [--json]` | 发现并串行同步 Forum 的全部 public threads |
 | `dc search GUILD KEYWORD [-c CHANNEL_ID] [--json]` | 使用 Discord 原生搜索 |
 | `dc members GUILD [--max 50] [--json]` | 列出 guild 成员 |
 | `dc info GUILD [--json]` | 查看 guild 详情 |
@@ -126,12 +133,17 @@ discord timeline --by hour --json
 | 命令 | 说明 |
 |------|------|
 | `export CHANNEL [-f text\|json\|yaml] [-o FILE] [--hours N]` | 流式导出全部匹配的本地消息 |
+| `archive TARGET -o OUTPUT_DIR [--json]` | 原子发布 channel/thread/Forum 无损归档到 `OUTPUT_DIR/current` |
 | `purge CHANNEL [-y]` | 删除某个频道的本地缓存 |
 
 ## 行为说明
 
 - 大多数顶层查询命令读的是本地 SQLite，不是每次都直接查 Discord
 - `export` 按时间升序流式输出全部匹配的 SQLite 记录，不会把完整结果一次载入内存
+- `history --all` 和 `forum-sync` 每取得 100 条就先落库再推进游标；历史端与最新端都取得明确空响应后才标记边界完成
+- `sync-all` 有意跳过 type `15` Forum；Forum 使用 `forum-posts` 或 `forum-sync`
+- 附件短期签名 query 只用于下载，不进入 SQLite；CDN 下载使用不带 Discord Authorization 和 cookie 的独立客户端
+- `archive` 不覆盖已发布 generation；完整写入并 fsync 后才原子切换 `current`，文件合同见 [SCHEMA.md](./SCHEMA.md)
 - `discord dc sync-all` 现在会从 API 发现 guild/channel，所以空数据库也能直接冷启动
 - channel 名称解析基于本地数据库；如果一个名字命中多个频道，CLI 会报错并要求你改用更具体的名字或 channel ID
 

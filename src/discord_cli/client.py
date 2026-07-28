@@ -12,6 +12,7 @@ import httpx
 
 from .config import API_BASE, CHROME_UA, SEC_CH_UA, get_token
 from .exceptions import RateLimitError
+from .message_data import canonicalize_message
 
 # Discord epoch: 2015-01-01T00:00:00Z
 DISCORD_EPOCH = 1420070400000
@@ -156,8 +157,15 @@ async def fetch_messages(
         if not data:
             break
 
+        observed_at = datetime.now(timezone.utc)
         for msg in data:
-            all_messages.append(_parse_message(msg, channel_id))
+            all_messages.append(
+                canonicalize_message(
+                    msg,
+                    {"channel_id": channel_id},
+                    observed_at=observed_at,
+                )
+            )
 
         remaining -= len(data)
 
@@ -196,6 +204,108 @@ async def fetch_message_raw(
     if match is None:
         raise LookupError(f"message {message_id} not returned for channel {channel_id}")
     return match
+
+
+def _normalize_thread(thread: dict[str, Any]) -> dict[str, Any]:
+    metadata = thread.get("thread_metadata") or {}
+    return {
+        "thread_id": str(thread["id"]),
+        "guild_id": str(thread["guild_id"]),
+        "parent_id": str(thread["parent_id"]),
+        "name": thread.get("name") or str(thread["id"]),
+        "type": int(thread["type"]),
+        "owner_id": thread.get("owner_id"),
+        "archived": bool(metadata.get("archived", False)),
+        "locked": bool(metadata.get("locked", False)),
+        "archive_timestamp": metadata.get("archive_timestamp"),
+        "message_count": thread.get("message_count"),
+        "member_count": thread.get("member_count"),
+    }
+
+
+async def discover_forum_threads(
+    client: httpx.AsyncClient,
+    forum_id: str,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Discover active and archived public threads belonging to a Forum."""
+    forum = await _get(client, f"/channels/{forum_id}")
+    if forum.get("type") != 15:
+        raise ValueError(f"channel {forum_id} is not a Forum")
+    guild_id = forum.get("guild_id")
+    if not guild_id:
+        raise ValueError(f"Forum {forum_id} has no guild_id")
+
+    discovered: dict[str, dict[str, Any]] = {}
+
+    async def collect_active_via_web_search() -> None:
+        offset = 0
+        while True:
+            payload = await _get(
+                client,
+                f"/channels/{forum_id}/threads/search",
+                archived="false",
+                limit=25,
+                offset=offset,
+            )
+            items = payload.get("threads", [])
+            for item in items:
+                if str(item.get("parent_id")) == forum_id and item.get("type") == 11:
+                    normalized = _normalize_thread(item)
+                    discovered[normalized["thread_id"]] = normalized
+            if not payload.get("has_more"):
+                break
+            if not items:
+                raise ValueError("Forum thread search has_more with an empty page")
+            offset += len(items)
+
+    async def collect_active() -> None:
+        try:
+            payload = await _get(client, f"/guilds/{guild_id}/threads/active")
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 403:
+                raise
+            await collect_active_via_web_search()
+            return
+        for item in payload.get("threads", []):
+            if str(item.get("parent_id")) == forum_id and item.get("type") == 11:
+                normalized = _normalize_thread(item)
+                discovered[normalized["thread_id"]] = normalized
+
+    await collect_active()
+
+    before: str | None = None
+    seen_cursors: set[str] = set()
+    while True:
+        params: dict[str, Any] = {"limit": 100}
+        if before is not None:
+            params["before"] = before
+        payload = await _get(
+            client,
+            f"/channels/{forum_id}/threads/archived/public",
+            **params,
+        )
+        items = payload.get("threads", [])
+        for item in items:
+            if str(item.get("parent_id")) == forum_id and item.get("type") == 11:
+                normalized = _normalize_thread(item)
+                discovered[normalized["thread_id"]] = normalized
+        if not payload.get("has_more"):
+            break
+        cursors = [
+            (item.get("thread_metadata") or {}).get("archive_timestamp")
+            for item in items
+        ]
+        cursors = [cursor for cursor in cursors if cursor]
+        if not cursors:
+            raise ValueError("archived Forum page has_more without archive timestamp")
+        next_before = min(cursors)
+        if next_before in seen_cursors:
+            raise ValueError("archived Forum pagination cursor repeated")
+        seen_cursors.add(next_before)
+        before = next_before
+
+    await collect_active()
+    return forum, [discovered[key] for key in sorted(discovered, key=int)]
 
 
 def _parse_message(msg: dict, channel_id: str) -> dict:

@@ -28,6 +28,10 @@ discord-cli uses the Discord HTTP API with a **user token** from your local sess
 ## Features
 
 - Local-first SQLite storage for history, sync, search, export, and analytics
+- Lossless Discord Message Objects, including embeds, replies, components, reactions, and attachment metadata
+- Optional attachment downloads with byte counts and SHA-256 verification
+- Forum post discovery and serial public-thread sync
+- Atomic analysis archives with raw JSONL, normalized JSONL/CSV, embed/link/reaction tables, and a manifest
 - `discord dc sync-all` discovers accessible text channels and bootstraps from the API
 - Query commands support `--yaml` and `--json` for scripting and AI agent integration
 - Non-TTY stdout defaults to YAML; override with `OUTPUT=yaml|json|rich|auto`
@@ -104,10 +108,13 @@ discord timeline --by hour --json
 |---------|-------------|
 | `dc guilds [--json]` | List joined guilds |
 | `dc channels GUILD [--json]` | List text channels in a guild |
-| `dc history CHANNEL [-n 1000] [--before MESSAGE_ID]` | Fetch message history for one channel, optionally before a known boundary |
+| `dc history CHANNEL [-n 1000] [--before MESSAGE_ID] [--attachments-dir DIR]` | Fetch and losslessly store one bounded history segment |
+| `dc history CHANNEL --all [--refresh] [--attachments-dir DIR]` | Page to the historical boundary, then sync to the current boundary without a total-message cap |
 | `dc sync CHANNEL [-n 5000]` | Incrementally sync one channel |
 | `dc sync-all [-n 5000]` | Discover and sync accessible text channels |
 | `dc tail CHANNEL [--once]` | Poll and follow new messages like `tail -f` |
+| `dc forum-posts FORUM [--json]` | Discover active and all archived public Forum threads without writing SQLite |
+| `dc forum-sync FORUM [--attachments-dir DIR] [--json]` | Discover and serially sync every public Forum thread |
 | `dc search GUILD KEYWORD [-c CHANNEL_ID] [--json]` | Use Discord native search |
 | `dc members GUILD [--max 50] [--json]` | List guild members |
 | `dc info GUILD [--json]` | Show guild info |
@@ -128,12 +135,17 @@ discord timeline --by hour --json
 | Command | Description |
 |---------|-------------|
 | `export CHANNEL [-f text\|json\|yaml] [-o FILE] [--hours N]` | Stream all matching stored messages |
+| `archive TARGET -o OUTPUT_DIR [--json]` | Atomically publish a lossless channel/thread/Forum archive under `OUTPUT_DIR/current` |
 | `purge CHANNEL [-y]` | Delete stored messages for a channel |
 
 ## Behavior Notes
 
 - Most top-level query commands read from local SQLite, not directly from Discord.
 - `export` streams all matching SQLite rows in chronological order without loading the complete result into memory.
+- `history --all` and `forum-sync` persist every 100-message page before advancing the cursor. Completion requires explicit empty responses at both history and current boundaries.
+- `sync-all` intentionally skips Forum parents; use `forum-posts` or `forum-sync` for type `15` channels.
+- Attachment signed query parameters are used only for download and are not persisted. CDN downloads use a separate client without Discord authorization or cookies.
+- `archive` never overwrites a published generation. It writes a new generation, fsyncs it, then atomically changes the `current` symlink. See [SCHEMA.md](./SCHEMA.md).
 - `discord dc sync-all` now bootstraps by discovering guilds and channels through the API, so it works on a fresh database.
 - Channel names are resolved against the local database. If a name matches multiple channels, the CLI will stop and ask you to use a more specific name or a channel ID.
 

@@ -81,17 +81,6 @@ async def download_attachment(
                     output.flush()
                     os.fsync(output.fileno())
 
-        declared_size = int(attachment["declared_size"])
-        if downloaded_bytes != declared_size:
-            part_path.unlink(missing_ok=True)
-            return DownloadResult(
-                status="failed",
-                error=(
-                    f"size_mismatch attachment_id:{attachment_id} "
-                    f"expected:{declared_size} actual:{downloaded_bytes}"
-                ),
-            )
-
         os.replace(part_path, final_path)
         _fsync_directory(directory)
         return DownloadResult(

@@ -76,7 +76,8 @@ Browser Bridge 在 `chinese` 消息 `1531494595634925670` 上确认两个 attach
 - 本地 user-token 对 `GET /channels/{channel_id}/messages/{message_id}` 实测返回 `403`；同一认证使用 `GET /channels/{channel_id}/messages?around={message_id}&limit=1` 成功返回目标完整 Message Object 与当前有效 attachment URL。代码必须校验响应中存在精确目标 ID。
 - Attachment Object 包含 `id`、`filename`、`content_type`、`size`、`url`、`proxy_url`、`width`、`height`、`description` 和 `ephemeral` 等字段。
 - Discord attachment CDN URL 的 `ex`、`is`、`hm` 是短期签名参数；重新获取消息会得到当前有效 URL。
-- Forum 是 type `15`，Forum post 是 type `11` public thread。active threads 来自 guild 级接口，archived public threads 按 `archive_timestamp` 分页。
+- Forum 是 type `15`，Forum post 是 type `11` public thread。官方 active threads 来自 guild 级接口，archived public threads 按 `archive_timestamp` 分页。2026-07-29 实测本地 user token 对 `/guilds/{guild_id}/threads/active` 返回 `403`；Discord Web 对 Forum 使用 `/channels/{forum_id}/threads/search`。CLI 只在 guild active route 返回 `403` 时按 Web 客户端的 channel-scoped search 分页回退。
+- 2026-07-29 对 `smb-tools` 执行真实 `forum-sync --attachments-dir`：发现 `30` 个 public threads，保存 `772` 条唯一消息且 `raw_json` 全部非空；发现 `130` 个 attachments。初始下载器因把 `declared_size` 当作 CDN 响应大小拒绝 `7` 个转码对象，实测这些记录存在 `.png` 文件名配 `image/jpeg` 或 `image/webp` 的 Discord 元数据。`declared_size` 只作为来源元数据保存，下载证据以实际文件大小和 SHA-256 为准。
 
 核对来源：
 
@@ -291,12 +292,12 @@ discord dc forum-sync FORUM [--refresh] [--attachments-dir DIR] [--json|--yaml]
 
 顺序固定为：
 
-1. 获取一次 `/guilds/{guild_id}/threads/active`，过滤 `parent_id == forum_id` 且 `type == 11`。
+1. 获取一次 `/guilds/{guild_id}/threads/active`；若且仅若 user token 收到 `403`，改用 `/channels/{forum_id}/threads/search?archived=false&limit=25&offset=N` 完整分页。两条路径都过滤 `parent_id == forum_id` 且 `type == 11`。
 2. 完整分页 `/channels/{forum_id}/threads/archived/public`。
-3. 再获取一次 active threads。
+3. 再按第 1 步相同路径获取一次 active threads。
 4. 按 `thread_id` 合并，后取得对象覆盖先前对象。
 
-archived `has_more=true` 时，下一页 `before` 使用本页最旧非空 `thread_metadata.archive_timestamp`。空页、缺失游标或重复游标均为发现失败，不能把结果标成完整。
+archived `has_more=true` 时，下一页 `before` 使用本页最旧非空 `thread_metadata.archive_timestamp`。Web search `has_more=true` 时按本页实际 thread 数推进 `offset`。空页、缺失游标或重复游标均为发现失败，不能把结果标成完整。
 
 ### 8.3 Thread 消息
 
@@ -322,8 +323,8 @@ archived `has_more=true` 时，下一页 `before` 使用本页最旧非空 `thre
 - CDN 下载必须使用独立、无 Authorization、无 cookie 的 `httpx.AsyncClient`。
 - attachment 下载 URL 只接受 `https`、无 userinfo、无显式端口，host 小写后精确等于 `cdn.discordapp.com` 或 `media.discordapp.net`，且 path 以 `/attachments/` 开头；拒绝子域后缀匹配、IP、其他端口和混淆 host。
 - CDN client 固定 `follow_redirects=False`，任何 `3xx` 都标记失败，最大重定向次数为 `0`。
-- 使用 `stream` 分块写入同目录 `.part` 文件，同时累计字节数和 SHA-256；大小与哈希通过后先 `flush` 并 `fsync` `.part`，再 `os.replace` 原子改名并 `fsync` 父目录，最后提交数据库 `downloaded` 证据。
-- 下载后 `downloaded_bytes` 必须等于实际文件大小；与 API `declared_size` 不一致时标记 `failed`，保留错误，不发布最终文件。
+- 使用 `stream` 分块写入同目录 `.part` 文件，同时累计实际字节数和 SHA-256；流完整结束后先 `flush` 并 `fsync` `.part`，再 `os.replace` 原子改名并 `fsync` 父目录，最后提交数据库 `downloaded` 证据。
+- `downloaded_bytes` 必须等于实际文件大小。Discord API 的 `declared_size` 是来源元数据；Discord CDN 可能返回 JPEG/WebP 转码对象，因此两者不一致不构成失败，必须分别保留。
 - 已有文件只有在数据库 SHA-256、实际字节数和重新计算 SHA-256 一致时才跳过。
 - 失败不回滚已持久化消息；attachment 标记 `failed`，目标归档保持 `partial`。
 
@@ -337,8 +338,8 @@ archived `has_more=true` 时，下一页 `before` 使用本页最旧非空 `thre
 | --- | --- | --- | --- |
 | `not_requested` / `failed` | 取得 fresh signed URL，准备下载 | `pending` | 先在事务中提交 `pending`，再开始网络请求 |
 | `pending` | 进程启动或重跑发现 | `failed` | 删除该 attachment 的 `.part`，保留最终文件待完整校验 |
-| `pending` | 下载、大小与 SHA-256 校验成功 | `downloaded` | `os.replace` 发布最终文件后提交证据字段 |
-| `pending` | 网络、host、redirect、大小或文件错误 | `failed` | 删除 `.part`，清空未完成证据并记录清理过的错误摘要 |
+| `pending` | 下载流结束并完成实际大小与 SHA-256 计算 | `downloaded` | `os.replace` 发布最终文件后提交证据字段 |
+| `pending` | 网络、host、redirect 或文件错误 | `failed` | 删除 `.part`，清空未完成证据并记录清理过的错误摘要 |
 | 任意非 `downloaded` | fresh Message Object 不再含该 attachment，或消息明确返回 404 | `missing` | 删除 `.part`，不删除其他用户文件 |
 | `downloaded` | 本地文件、大小或 SHA-256 复验失败 | `failed` | 不信任现有文件；重新取得 fresh URL 后覆盖同名最终文件 |
 

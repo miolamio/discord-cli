@@ -216,3 +216,72 @@ def test_strict_upsert_backfills_raw_and_tracks_semantic_changes(tmp_path):
     assert row["last_fetched_at"] == "2026-07-29T00:32:00+00:00"
     assert "+0.030 SOL | $2.20 USD" in row["raw_json"]
     assert db_path.exists()
+
+
+def test_forum_discovery_persists_threads_and_independent_sync_states(tmp_path):
+    threads = [
+        {
+            "thread_id": "101",
+            "guild_id": "g-1",
+            "parent_id": "f-1",
+            "name": "first",
+            "type": 11,
+            "owner_id": "u-1",
+            "archived": False,
+            "locked": False,
+            "archive_timestamp": None,
+            "message_count": 3,
+            "member_count": 2,
+        },
+        {
+            "thread_id": "102",
+            "guild_id": "g-1",
+            "parent_id": "f-1",
+            "name": "second",
+            "type": 11,
+            "owner_id": "u-2",
+            "archived": True,
+            "locked": True,
+            "archive_timestamp": "2026-07-28T10:00:00+00:00",
+            "message_count": 9,
+            "member_count": 4,
+        },
+    ]
+
+    with MessageDB(tmp_path / "messages.db") as db:
+        db.complete_forum_discovery("f-1", threads, "2026-07-29T01:00:00+00:00")
+        stored = db.list_threads("f-1")
+        forum_state = db.get_sync_state("f-1")
+        thread_states = [db.get_sync_state(item["thread_id"]) for item in stored]
+
+    assert [item["thread_id"] for item in stored] == ["101", "102"]
+    assert forum_state["target_kind"] == "forum"
+    assert forum_state["discovery_complete"] == 1
+    assert forum_state["discovery_completed_at"] == "2026-07-29T01:00:00+00:00"
+    assert [state["target_kind"] for state in thread_states] == ["thread", "thread"]
+    assert [state["history_complete"] for state in thread_states] == [0, 0]
+
+
+def test_attachment_download_result_is_persisted(tmp_path):
+    message = canonicalize_message(complete_message(), {})
+
+    with MessageDB(tmp_path / "messages.db") as db:
+        db.upsert_messages_strict([message])
+        record = db.list_attachments(channel_id=message["channel_id"])[0]
+        db.update_attachment_download(
+            record["channel_id"],
+            record["message_id"],
+            record["attachment_id"],
+            status="downloaded",
+            local_path="attachments/image.png",
+            downloaded_bytes=4242,
+            sha256="a" * 64,
+            attempted_at="2026-07-29T01:00:00+00:00",
+            error=None,
+        )
+        updated = db.list_attachments(channel_id=message["channel_id"])[0]
+
+    assert updated["download_status"] == "downloaded"
+    assert updated["local_path"] == "attachments/image.png"
+    assert updated["downloaded_bytes"] == 4242
+    assert updated["sha256"] == "a" * 64

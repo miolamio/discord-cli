@@ -101,7 +101,8 @@ async def test_download_attachment_rejects_unsafe_host_before_network(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_download_attachment_does_not_publish_size_mismatch(tmp_path):
+async def test_download_attachment_records_actual_size_when_declared_size_differs(tmp_path):
+    body = b"converted-image"
     result = await attachments.download_attachment(
         {
             "channel_id": "1",
@@ -112,13 +113,15 @@ async def test_download_attachment_does_not_publish_size_mismatch(tmp_path):
             "url": SIGNED_ATTACHMENT_URL,
         },
         tmp_path,
-        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"short")),
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, content=body)),
     )
 
-    assert result.status == "failed"
-    assert result.error == "size_mismatch attachment_id:3 expected:999 actual:5"
+    expected_path = tmp_path / "1" / "2" / "3-unsafe.png"
+    assert result.status == "downloaded"
+    assert result.downloaded_bytes == len(body)
+    assert result.sha256 == hashlib.sha256(body).hexdigest()
+    assert expected_path.read_bytes() == body
     assert not list(tmp_path.rglob("*.part"))
-    assert not list(tmp_path.rglob("3-unsafe.png"))
 
 
 @pytest.mark.asyncio
