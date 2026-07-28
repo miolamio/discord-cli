@@ -6,6 +6,7 @@ import json
 import logging
 import sqlite3
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,78 @@ CREATE TABLE IF NOT EXISTS messages (
     content       TEXT,
     timestamp     TEXT    NOT NULL,
     raw_json      TEXT,
+    message_type  INTEGER,
+    author_bot    INTEGER,
+    webhook_id    TEXT,
+    application_id TEXT,
+    edited_timestamp TEXT,
+    reply_to_message_id TEXT,
+    last_fetched_at TEXT,
     UNIQUE(platform, channel_id, msg_id)
+);
+"""
+
+_MESSAGE_MIGRATIONS = {
+    "message_type": "INTEGER",
+    "author_bot": "INTEGER",
+    "webhook_id": "TEXT",
+    "application_id": "TEXT",
+    "edited_timestamp": "TEXT",
+    "reply_to_message_id": "TEXT",
+    "last_fetched_at": "TEXT",
+}
+
+_CREATE_ARCHIVE_TABLES = """
+CREATE TABLE IF NOT EXISTS threads (
+    thread_id TEXT PRIMARY KEY,
+    guild_id TEXT NOT NULL,
+    parent_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    type INTEGER NOT NULL,
+    owner_id TEXT,
+    last_message_id TEXT,
+    message_count INTEGER,
+    total_message_sent INTEGER,
+    archived INTEGER NOT NULL,
+    locked INTEGER NOT NULL,
+    archive_timestamp TEXT,
+    applied_tags_json TEXT NOT NULL DEFAULT '[]',
+    first_discovered_at TEXT NOT NULL,
+    last_discovered_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS attachments (
+    channel_id TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    attachment_id TEXT NOT NULL,
+    guild_id TEXT,
+    thread_id TEXT,
+    filename TEXT NOT NULL,
+    description TEXT,
+    content_type TEXT,
+    declared_size INTEGER NOT NULL,
+    width INTEGER,
+    height INTEGER,
+    canonical_url TEXT NOT NULL,
+    canonical_proxy_url TEXT,
+    ephemeral INTEGER NOT NULL DEFAULT 0,
+    download_status TEXT NOT NULL,
+    local_path TEXT,
+    downloaded_bytes INTEGER,
+    sha256 TEXT,
+    last_attempt_at TEXT,
+    last_error TEXT,
+    PRIMARY KEY (channel_id, message_id, attachment_id)
+);
+CREATE TABLE IF NOT EXISTS sync_state (
+    target_id TEXT PRIMARY KEY,
+    target_kind TEXT NOT NULL,
+    history_before TEXT,
+    history_complete INTEGER NOT NULL DEFAULT 0,
+    newest_message_id TEXT,
+    discovery_complete INTEGER NOT NULL DEFAULT 0,
+    discovery_completed_at TEXT,
+    last_synced_at TEXT,
+    last_error TEXT
 );
 """
 
@@ -38,6 +110,13 @@ CREATE INDEX IF NOT EXISTS idx_messages_content ON messages(content);
 CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_name);
 CREATE INDEX IF NOT EXISTS idx_messages_guild ON messages(guild_id);
 """
+
+
+@dataclass(frozen=True)
+class WriteStats:
+    inserted: int = 0
+    updated: int = 0
+    unchanged: int = 0
 
 
 class ChannelResolutionError(ValueError):
@@ -86,7 +165,17 @@ class MessageDB:
         self.conn = sqlite3.connect(str(self.db_path))
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.executescript(_CREATE_TABLE + _CREATE_INDEX)
+        self.conn.executescript(_CREATE_TABLE + _CREATE_INDEX + _CREATE_ARCHIVE_TABLES)
+        self._migrate_messages()
+
+    def _migrate_messages(self) -> None:
+        columns = {
+            row["name"] for row in self.conn.execute("PRAGMA table_info(messages)")
+        }
+        for name, sql_type in _MESSAGE_MIGRATIONS.items():
+            if name not in columns:
+                self.conn.execute(f"ALTER TABLE messages ADD COLUMN {name} {sql_type}")
+        self.conn.commit()
 
     def __enter__(self):
         return self
@@ -97,38 +186,108 @@ class MessageDB:
 
     def insert_batch(self, messages: list[dict], platform: str = "discord") -> int:
         """Batch insert messages. Returns rows actually inserted (excluding dupes)."""
-        if not messages:
-            return 0
-        rows = [
-            (
-                platform,
-                m.get("guild_id"),
-                m.get("guild_name"),
-                m["channel_id"],
-                m.get("channel_name"),
-                m["msg_id"],
-                m.get("sender_id"),
-                m.get("sender_name"),
-                m.get("content"),
-                m["timestamp"].isoformat() if isinstance(m["timestamp"], datetime) else m["timestamp"],
-                json.dumps(m["raw_json"], ensure_ascii=False) if m.get("raw_json") else None,
-            )
-            for m in messages
-        ]
         try:
-            before = self.conn.total_changes
-            self.conn.executemany(
-                """INSERT OR IGNORE INTO messages
-                   (platform, guild_id, guild_name, channel_id, channel_name,
-                    msg_id, sender_id, sender_name, content, timestamp, raw_json)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                rows,
-            )
-            self.conn.commit()
-            return self.conn.total_changes - before
+            return self.upsert_messages_strict(messages, platform=platform).inserted
         except sqlite3.Error as e:
             log.warning("insert_batch failed: %s", e)
             return 0
+
+    def upsert_messages_strict(
+        self, messages: list[dict], platform: str = "discord"
+    ) -> WriteStats:
+        inserted = updated = unchanged = 0
+        try:
+            with self.conn:
+                for message in messages:
+                    result = self._upsert_message(message, platform)
+                    if result == "inserted":
+                        inserted += 1
+                    elif result == "updated":
+                        updated += 1
+                    else:
+                        unchanged += 1
+                    self._upsert_attachments(message.get("attachment_records", []))
+        except sqlite3.Error:
+            raise
+        return WriteStats(inserted=inserted, updated=updated, unchanged=unchanged)
+
+    def _upsert_message(self, message: dict, platform: str) -> str:
+        timestamp = message["timestamp"]
+        if isinstance(timestamp, datetime):
+            timestamp = timestamp.isoformat()
+        raw_json = (
+            json.dumps(message["raw_json"], ensure_ascii=False, sort_keys=True)
+            if message.get("raw_json") is not None
+            else None
+        )
+        values = {
+            "platform": platform,
+            "guild_id": message.get("guild_id"),
+            "guild_name": message.get("guild_name"),
+            "channel_id": message["channel_id"],
+            "channel_name": message.get("channel_name"),
+            "msg_id": message["msg_id"],
+            "sender_id": message.get("sender_id"),
+            "sender_name": message.get("sender_name"),
+            "content": message.get("content"),
+            "timestamp": timestamp,
+            "raw_json": raw_json,
+            "message_type": message.get("message_type"),
+            "author_bot": message.get("author_bot"),
+            "webhook_id": message.get("webhook_id"),
+            "application_id": message.get("application_id"),
+            "edited_timestamp": message.get("edited_timestamp"),
+            "reply_to_message_id": message.get("reply_to_message_id"),
+            "last_fetched_at": message.get("last_fetched_at"),
+        }
+        existing = self.conn.execute(
+            "SELECT * FROM messages WHERE platform = ? AND channel_id = ? AND msg_id = ?",
+            (platform, message["channel_id"], message["msg_id"]),
+        ).fetchone()
+        columns = list(values)
+        if existing is None:
+            placeholders = ", ".join("?" for _ in columns)
+            self.conn.execute(
+                f"INSERT INTO messages ({', '.join(columns)}) VALUES ({placeholders})",
+                [values[column] for column in columns],
+            )
+            return "inserted"
+
+        semantic_columns = [column for column in columns if column != "last_fetched_at"]
+        changed = any(existing[column] != values[column] for column in semantic_columns)
+        update_columns = columns if changed else ["last_fetched_at"]
+        assignments = ", ".join(f"{column} = ?" for column in update_columns)
+        self.conn.execute(
+            f"UPDATE messages SET {assignments} WHERE platform = ? AND channel_id = ? AND msg_id = ?",
+            [values[column] for column in update_columns]
+            + [platform, message["channel_id"], message["msg_id"]],
+        )
+        return "updated" if changed else "unchanged"
+
+    def _upsert_attachments(self, records: list[dict]) -> None:
+        for record in records:
+            columns = list(record)
+            placeholders = ", ".join("?" for _ in columns)
+            update_columns = [
+                column
+                for column in columns
+                if column not in {"channel_id", "message_id", "attachment_id", "download_status"}
+            ]
+            assignments = ", ".join(
+                f"{column} = excluded.{column}" for column in update_columns
+            )
+            assignments += ", download_status = CASE "
+            assignments += (
+                "WHEN attachments.download_status = 'downloaded' "
+                "AND attachments.sha256 IS NOT NULL THEN attachments.download_status "
+                "ELSE excluded.download_status END"
+            )
+            self.conn.execute(
+                f"""INSERT INTO attachments ({', '.join(columns)}) VALUES ({placeholders})
+                    ON CONFLICT(channel_id, message_id, attachment_id)
+                    DO UPDATE SET {assignments}""",
+                [record[column] for column in columns],
+            )
 
     def resolve_channel_id(self, channel_str: str) -> str | None:
         """Resolve a channel string (name or ID) to a database channel_id.

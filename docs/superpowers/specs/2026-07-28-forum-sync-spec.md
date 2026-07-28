@@ -49,7 +49,7 @@ title: Discord 无损归档与 Forum 同步规格
 
 ### 2.2 Embed 真实样本
 
-Browser Bridge 在 `success` 消息 `1531623756370284545` 上确认页面包含：
+2026-07-29，Browser Bridge 在 `success` 消息 `1531623756370284545` 上确认页面包含：
 
 - `Net Gains`: `+0.026 SOL`、`$1.88 USD`；
 - 完整 wallet URL：`4BQ6ATUt26GFdiYQfht23iwfKyYD9D7XbL5ATqNGk3xK`；
@@ -67,13 +67,13 @@ Browser Bridge 在 `chinese` 消息 `1531494595634925670` 上确认两个 attach
 - `1531494595219947690/image.png`；
 - `1531494595588784239/image.png`。
 
-两者均具有带 `ex`、`is`、`hm` 的有效 Discord CDN 签名 URL。第一张图片已在 Discord UI 中完整加载，实际尺寸为 `2075×885`。这证明当前账号重新读取仍存在的旧消息时，可以取得并读取附件；代码下载器的落盘与 SHA-256 尚未实现，必须通过本规格的 TDD 和真实验收后才能标记完成。
+两者均具有带 `ex`、`is`、`hm` 的有效 Discord CDN 签名 URL。2026-07-29，第一张图片先在 Discord UI 中完整加载，再由本分支代码下载器通过集合消息端点重新取得 signed URL 并实际落盘：PNG `2075×885`、`124,328` bytes、SHA-256 `d6ab471e26a0b9fb2dbf85f7a742486e3e16498b4629678af374f59c060d818d`。这证明当前账号重新读取仍存在的旧消息时，可以取得并下载原始附件；完整频道恢复仍须完成第 7、9.3 节状态机后验收。
 
 ### 2.4 官方接口边界
 
 - Message Object 包含 `embeds`、`attachments`、`reactions`、`components`、`message_reference`、`referenced_message`、`edited_timestamp`、`flags`、`type`、`webhook_id` 和 `application_id` 等字段。
 - Get Channel Messages 每页最多 100 条；`before`、`after`、`around` 互斥。
-- Get Channel Message 可按 channel 与 message snowflake 重新获取单条消息及当前有效 attachment URL。
+- 本地 user-token 对 `GET /channels/{channel_id}/messages/{message_id}` 实测返回 `403`；同一认证使用 `GET /channels/{channel_id}/messages?around={message_id}&limit=1` 成功返回目标完整 Message Object 与当前有效 attachment URL。代码必须校验响应中存在精确目标 ID。
 - Attachment Object 包含 `id`、`filename`、`content_type`、`size`、`url`、`proxy_url`、`width`、`height`、`description` 和 `ephemeral` 等字段。
 - Discord attachment CDN URL 的 `ex`、`is`、`hm` 是短期签名参数；重新获取消息会得到当前有效 URL。
 - Forum 是 type `15`，Forum post 是 type `11` public thread。active threads 来自 guild 级接口，archived public threads 按 `archive_timestamp` 分页。
@@ -346,7 +346,7 @@ archived `has_more=true` 时，下一页 `before` 使用本页最旧非空 `thre
 
 1. `downloaded` 先按数据库字节数与 SHA-256 复验本地文件；有效则跳过且不发网络请求，缺失或不一致则转 `failed`。
 2. 崩溃遗留的 `pending` 先转 `failed` 并删除对应 `.part`。
-3. 对 `not_requested`、`failed`、`missing` 调用 `GET /channels/{channel_id}/messages/{message_id}` 重新取得当前 Message Object 和 fresh signed URL；同一消息的多个附件共用这一次响应。
+3. 对 `not_requested`、`failed`、`missing` 调用 `GET /channels/{channel_id}/messages?around={message_id}&limit=1`，校验响应含精确目标 ID 后取得当前 Message Object 和 fresh signed URL；同一消息的多个附件共用这一次响应。直接单消息资源端点在当前 user-token 运行时返回 `403`，不得使用。
 4. 若消息成功返回但指定 attachment ID 已不存在，标记 `missing`；瞬时 API 错误只标记 `failed`，不得误判 `missing`。
 5. 每个 attachment 每次命令只执行一次 CDN 下载尝试；失败留给下一次命令重试，不在同一进程内循环。
 6. 附件恢复不清除或推进 `history_before`、`newest_message_id`；分页处理新消息时仍可直接使用该页内存中的 signed URL。
@@ -497,7 +497,7 @@ failures: []
 - `AC-7`：attachment 状态严格遵循第 9.3 节；重跑先复验所有 downloaded 文件，损坏或失败项按单消息刷新 signed URL，每次命令每个附件至多下载一次，且不会重复请求已验证文件。
 - `AC-8`：归档命令生成第 10 节全部适用文件，稳定排序，CSV 正确转义，完整 ID/地址/signature 不缩写；generation 未完整时不切换 `current`，完整 generation 通过一次原子 symlink 替换发布。
 - `AC-9`：raw、normalized、CSV、SQLite 唯一消息和 manifest 计数一致；Forum thread 数和附件计数也一致。
-- `AC-10`：通过 `GET /channels/1354605676093247588/messages/1531623756370284545` 获取固定 `success` 消息，API canonical raw embed 非空；canonicalization 与归档派生结果保留完整 wallet、route mints、transaction signature、profit、fee 和链接，并逐项对照同一消息的 Browser 页面。
+- `AC-10`：通过 `GET /channels/1354605676093247588/messages?around=1531623756370284545&limit=1` 获取并精确校验固定 `success` 消息，API canonical raw embed 非空；canonicalization 与归档派生结果保留完整 wallet、route mints、transaction signature、profit、fee 和链接，并逐项对照同一消息的 Browser 页面。
 - `AC-11`：`chinese` 消息 `1531494595634925670` 至少一张图片由代码下载器实际落盘，尺寸可读，实际字节数与数据库一致，SHA-256 复算一致；输出不含签名 query。
 - `AC-12`：reply fixture 与真实样本保存 `message_reference.message_id` 和 `referenced_message`；Forum 父关系只来自 `threads.parent_id`。
 - `AC-13`：bot/webhook/application/message type 可区分用户讨论、自动播报和应用消息；每条消息保存 `last_fetched_at`，reaction 派生行以该值明确标记 observed-at 快照。

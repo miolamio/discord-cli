@@ -180,6 +180,24 @@ async def fetch_messages(
     return all_messages
 
 
+async def fetch_message_raw(
+    client: httpx.AsyncClient,
+    channel_id: str,
+    message_id: str,
+) -> dict:
+    """Fetch one complete Discord Message Object without flattening it."""
+    messages = await _get(
+        client,
+        f"/channels/{channel_id}/messages",
+        around=message_id,
+        limit=1,
+    )
+    match = next((message for message in messages if message.get("id") == message_id), None)
+    if match is None:
+        raise LookupError(f"message {message_id} not returned for channel {channel_id}")
+    return match
+
+
 def _parse_message(msg: dict, channel_id: str) -> dict:
     """Parse a raw Discord message into our standard format."""
     author = msg.get("author", {})
