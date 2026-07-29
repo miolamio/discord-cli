@@ -114,7 +114,7 @@ discord timeline --by hour --json
 | `dc sync-all [-n 5000]` | Discover and sync accessible text channels |
 | `dc tail CHANNEL [--once]` | Poll and follow new messages like `tail -f` |
 | `dc forum-posts FORUM [--json]` | Discover active and all archived public Forum threads without writing SQLite |
-| `dc forum-sync FORUM [--attachments-dir DIR] [--json]` | Discover and serially sync every public Forum thread |
+| `dc forum-sync FORUM [--refresh] [--attachments-dir DIR] [--json]` | Discover and serially sync every public Forum thread; optionally restart every thread scan |
 | `dc search GUILD KEYWORD [-c CHANNEL_ID] [--json]` | Use Discord native search |
 | `dc members GUILD [--max 50] [--json]` | List guild members |
 | `dc info GUILD [--json]` | Show guild info |

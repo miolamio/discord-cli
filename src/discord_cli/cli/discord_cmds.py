@@ -595,6 +595,7 @@ def dc_forum_posts(forum: str, as_json: bool, as_yaml: bool):
 
 @discord_group.command("forum-sync")
 @click.argument("forum")
+@click.option("--refresh", is_flag=True, help="Restart every discovered thread scan")
 @click.option(
     "--attachments-dir",
     type=click.Path(path_type=Path, file_okay=False),
@@ -603,6 +604,7 @@ def dc_forum_posts(forum: str, as_json: bool, as_yaml: bool):
 @structured_output_options
 def dc_forum_sync(
     forum: str,
+    refresh: bool,
     attachments_dir: Path | None,
     as_json: bool,
     as_yaml: bool,
@@ -633,6 +635,7 @@ def dc_forum_sync(
                                 "thread_id": thread_id,
                             },
                             attachments_dir=attachments_dir,
+                            refresh=refresh,
                         )
                         fetched_total += result["fetched_messages"]
                         if result["attachments_failed"]:

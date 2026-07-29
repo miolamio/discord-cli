@@ -112,7 +112,7 @@ discord timeline --by hour --json
 | `dc sync-all [-n 5000]` | 自动发现并同步可访问的文字频道 |
 | `dc tail CHANNEL [--once]` | 像 `tail -f` 一样轮询新消息 |
 | `dc forum-posts FORUM [--json]` | 发现 active 和全部 archived public Forum threads，不写 SQLite |
-| `dc forum-sync FORUM [--attachments-dir DIR] [--json]` | 发现并串行同步 Forum 的全部 public threads |
+| `dc forum-sync FORUM [--refresh] [--attachments-dir DIR] [--json]` | 发现并串行同步 Forum 的全部 public threads；可从头重扫每个 thread |
 | `dc search GUILD KEYWORD [-c CHANNEL_ID] [--json]` | 使用 Discord 原生搜索 |
 | `dc members GUILD [--max 50] [--json]` | 列出 guild 成员 |
 | `dc info GUILD [--json]` | 查看 guild 详情 |

@@ -1,14 +1,6 @@
 ---
 name: discord-cli
-description: Discord CLI with YAML-first structured output for AI agents — fetch chat history, search messages, sync channels, and AI analysis
-author: jackwener
-version: "0.2.8"
-tags:
-  - discord
-  - chat
-  - sync
-  - ai-analysis
-  - cli
+description: Use when reading, searching, syncing, exporting, or archiving Discord messages, channels, threads, Forums, embeds, or attachments through discord-cli.
 ---
 
 # discord-cli Skill
@@ -69,11 +61,23 @@ discord dc members <GUILD>   # List members
 
 ```bash
 discord dc history <CHANNEL_ID> -n 1000   # Fetch history
+discord dc history <CHANNEL_ID> --all --refresh --json  # Lossless full rescan
 discord dc sync <CHANNEL_ID>              # Incremental sync
 discord dc sync-all                       # Sync all known channels
 discord dc tail <CHANNEL_ID> -n 20        # Follow new messages live
 discord dc search <GUILD> "keyword"       # Native Discord search
 ```
+
+### Forum Posts
+
+```bash
+discord dc forum-posts <FORUM_ID> --json            # Discover public threads
+discord dc forum-sync <FORUM_ID> --refresh --json   # Rescan every thread serially
+discord archive <FORUM_ID> -o <OUTPUT_DIR> --json   # Publish analysis archive
+```
+
+Omit `--attachments-dir` to preserve attachment metadata without downloading files.
+Embeds are always stored in each message's canonical `raw_json`.
 
 ### Querying Stored Messages
 
@@ -93,6 +97,7 @@ discord timeline --by hour               # Hourly granularity
 
 ```bash
 discord export <CHANNEL> -f json -o out.json   # Export
+discord archive <CHANNEL> -o archive --json    # Lossless atomic archive
 discord purge <CHANNEL> -y                     # Delete stored
 ```
 

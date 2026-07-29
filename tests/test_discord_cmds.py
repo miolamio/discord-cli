@@ -325,6 +325,50 @@ def test_forum_cli_discovers_and_syncs_threads(tmp_path, monkeypatch):
         assert db.count("102") == 1
 
 
+def test_forum_sync_refresh_restarts_each_discovered_thread(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+    forum = {
+        "id": "f-1", "guild_id": "g-1", "name": "smb-tools", "type": 15
+    }
+    threads = [
+        {
+            "thread_id": "101", "guild_id": "g-1", "parent_id": "f-1",
+            "name": "post-101", "type": 11, "owner_id": "u-1",
+            "archived": False, "locked": False, "archive_timestamp": None,
+            "message_count": 1, "member_count": 1,
+        },
+    ]
+    refresh_values = []
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield object()
+
+    async def fake_discover(client, forum_id):
+        assert forum_id == "f-1"
+        return forum, threads
+
+    async def fake_sync_target_all(
+        client, db, target_id, *, target_kind, context, attachments_dir, refresh=False
+    ):
+        refresh_values.append((target_id, refresh))
+        return {
+            "fetched_messages": 0,
+            "attachments_failed": 0,
+        }
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    monkeypatch.setattr(discord_cmds, "discover_forum_threads", fake_discover)
+    monkeypatch.setattr(discord_cmds, "_sync_target_all", fake_sync_target_all)
+
+    result = CliRunner().invoke(
+        cli, ["dc", "forum-sync", "f-1", "--refresh", "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert refresh_values == [("101", True)]
+
+
 def test_dc_history_all_pages_until_both_boundaries_and_checkpoints(tmp_path, monkeypatch):
     db_path = tmp_path / "messages.db"
     monkeypatch.setenv("DB_PATH", str(db_path))
