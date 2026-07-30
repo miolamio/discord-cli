@@ -285,3 +285,36 @@ def test_attachment_download_result_is_persisted(tmp_path):
     assert updated["local_path"] == "attachments/image.png"
     assert updated["downloaded_bytes"] == 4242
     assert updated["sha256"] == "a" * 64
+
+
+def test_get_last_msg_id_compares_snowflakes_numerically(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+    with MessageDB() as db:
+        db.insert_batch(
+            [
+                {
+                    # 18 digits: largest as text, older as a number
+                    "msg_id": "999999999999999999",
+                    "channel_id": "c-1",
+                    "channel_name": "general",
+                    "sender_name": "Alice",
+                    "content": "older message",
+                    "timestamp": datetime(2026, 3, 10, 1, 0, tzinfo=timezone.utc),
+                },
+                {
+                    # 19 digits: the latest snowflake
+                    "msg_id": "1470194445839503420",
+                    "channel_id": "c-1",
+                    "channel_name": "general",
+                    "sender_name": "Bob",
+                    "content": "newer message",
+                    "timestamp": datetime(2026, 3, 10, 2, 0, tzinfo=timezone.utc),
+                },
+            ]
+        )
+
+        assert db.get_last_msg_id("c-1") == "1470194445839503420"
+
+
+def test_get_last_msg_id_returns_none_for_unknown_channel(seeded_db: MessageDB):
+    assert seeded_db.get_last_msg_id("c-nonexistent") is None
