@@ -18,12 +18,24 @@ from ._output import default_structured_format, error_payload
 console = Console(stderr=True)
 
 
+def _decode_raw_json(messages: Iterable[dict]) -> Iterable[dict]:
+    """Yield rows with raw_json as an object, not a JSON string inside JSON."""
+    for message in messages:
+        raw = message.get("raw_json")
+        if isinstance(raw, str):
+            try:
+                message["raw_json"] = json.loads(raw)
+            except ValueError:
+                pass
+        yield message
+
+
 def _write_messages(stream: TextIO, messages: Iterable[dict], fmt: str) -> int:
     count = 0
 
     if fmt == "json":
         stream.write("[")
-        for message in messages:
+        for message in _decode_raw_json(messages):
             rendered = json.dumps(message, ensure_ascii=False, indent=2, default=str)
             rendered = "\n".join(f"  {line}" for line in rendered.splitlines())
             stream.write(("\n" if count == 0 else ",\n") + rendered)
@@ -32,7 +44,7 @@ def _write_messages(stream: TextIO, messages: Iterable[dict], fmt: str) -> int:
         return count
 
     if fmt == "yaml":
-        for message in messages:
+        for message in _decode_raw_json(messages):
             stream.write(
                 yaml.safe_dump(
                     [message],

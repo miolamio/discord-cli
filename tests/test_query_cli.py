@@ -269,3 +269,24 @@ def test_whoami_auto_yaml_when_stdout_is_not_tty(monkeypatch):
     payload = yaml.safe_load(result.output)
     assert payload["ok"] is True
     assert payload["data"]["user"]["username"] == "alice"
+
+
+def test_query_rows_omit_raw_json_and_export_decodes_it(seeded_db: MessageDB):
+    seeded_db.conn.execute("UPDATE messages SET raw_json = ?", ('{"content": "hi", "embeds": []}',))
+    seeded_db.conn.commit()
+    runner = CliRunner()
+    row_keys = {
+        "id", "platform", "guild_id", "guild_name", "channel_id", "channel_name", "msg_id",
+        "sender_id", "sender_name", "content", "timestamp", "reply_to_message_id",
+    }
+
+    for args in (["search", "", "--json"], ["recent", "--json"]):
+        result = runner.invoke(cli, args)
+        assert result.exit_code == 0
+        rows = json.loads(result.output)["data"]
+        assert rows and all(set(row) == row_keys for row in rows)
+    assert all(set(row) == row_keys for row in seeded_db.get_today())
+
+    exported = json.loads(runner.invoke(cli, ["export", "general", "-f", "json"]).stdout)
+    assert exported
+    assert all(row["raw_json"] == {"content": "hi", "embeds": []} for row in exported)

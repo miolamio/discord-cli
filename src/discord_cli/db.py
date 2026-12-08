@@ -153,6 +153,14 @@ def _format_channel_match(channel: dict) -> str:
     return f"#{name} ({channel['channel_id']})"
 
 
+# Row shape of search, recent and today: no raw_json, which is several times larger
+# than the rest of the row. export and archive read the full row.
+_QUERY_COLUMNS = (
+    "id, platform, guild_id, guild_name, channel_id, channel_name, msg_id, "
+    "sender_id, sender_name, content, timestamp, reply_to_message_id"
+)
+
+
 class MessageDB:
     """SQLite message store with context manager support."""
 
@@ -503,7 +511,7 @@ class MessageDB:
         limit: int = 50,
     ) -> list[dict]:
         """Search messages by keyword."""
-        query = "SELECT * FROM messages WHERE content LIKE ?"
+        query = f"SELECT {_QUERY_COLUMNS} FROM messages WHERE content LIKE ?"
         params: list[Any] = [f"%{keyword}%"]
         if channel_id:
             query += " AND channel_id = ?"
@@ -558,7 +566,7 @@ class MessageDB:
         limit: int = 50,
     ) -> list[dict]:
         """Get the most recent messages, returned in chronological order."""
-        query = "SELECT * FROM messages WHERE 1=1"
+        query = f"SELECT {_QUERY_COLUMNS} FROM messages WHERE 1=1"
         params: list[Any] = []
         if channel_id:
             query += " AND channel_id = ?"
@@ -585,7 +593,7 @@ class MessageDB:
         today_local = now_utc.astimezone(local_tz).replace(hour=0, minute=0, second=0, microsecond=0)
         cutoff_utc = today_local.astimezone(timezone.utc).isoformat()
 
-        query = "SELECT * FROM messages WHERE timestamp >= ?"
+        query = f"SELECT {_QUERY_COLUMNS} FROM messages WHERE timestamp >= ?"
         params: list[Any] = [cutoff_utc]
         if channel_id:
             query += " AND channel_id = ?"

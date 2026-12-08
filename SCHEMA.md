@@ -20,6 +20,12 @@ error:
   message: Channel 'gen' matches multiple local channels.
 ```
 
+## Message rows
+
+`search`, `recent` and `today` return message rows with these keys: `id`, `platform`, `guild_id`, `guild_name`, `channel_id`, `channel_name`, `msg_id`, `sender_id`, `sender_name`, `content`, `timestamp`, `reply_to_message_id`. They never include `raw_json`.
+
+`export -f json|yaml` returns the full stored row, with `raw_json` as an object (`null` for rows stored before lossless storage).
+
 ## Tail JSON Lines
 
 `discord dc tail --jsonl` is a streaming protocol and does not use the success envelope. Each stdout line is one schema version 1 message event:

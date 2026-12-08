@@ -218,7 +218,7 @@ def test_dc_history_preserves_embeds_and_downloads_attachments(tmp_path, monkeyp
     payload = json.loads(result.output)
     assert payload["data"]["attachments_downloaded"] == 1
     with MessageDB(db_path) as db:
-        stored = db.get_latest(channel_id=raw["channel_id"], limit=1)[0]
+        stored = next(db.iter_recent(channel_id=raw["channel_id"], hours=None, limit=1))
         attachment = db.list_attachments(channel_id=raw["channel_id"])[0]
     assert json.loads(stored["raw_json"])["embeds"] == raw["embeds"]
     assert attachment["download_status"] == "downloaded"
