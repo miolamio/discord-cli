@@ -867,3 +867,80 @@ def test_full_scan_resumes_forward_from_confirmed_boundary_not_highest_stored_id
         )
 
     assert forward_cursors == ["100"]
+
+
+def test_dc_command_reports_api_error_as_envelope_not_traceback(tmp_path, monkeypatch):
+    import httpx
+
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield object()
+
+    async def fake_fetch_messages(client, channel_id, **kwargs):
+        request = httpx.Request("GET", f"https://discord.com/api/v10/channels/{channel_id}/messages")
+        raise httpx.HTTPStatusError("400", request=request, response=httpx.Response(400))
+
+    async def fake_context(client, channel_id):
+        return {"channel_name": None, "guild_name": None, "guild_id": None}
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    monkeypatch.setattr(discord_cmds, "fetch_messages", fake_fetch_messages)
+    monkeypatch.setattr(discord_cmds, "_fetch_channel_context", fake_context)
+
+    result = CliRunner().invoke(cli, ["dc", "sync", "no-such-name", "--json"])
+
+    assert result.exit_code == 1
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "bad_request"
+    assert "/channels/no-such-name/messages" in payload["error"]["message"]
+    assert payload["error"]["details"] == {"status_code": 400}
+
+    rich = CliRunner().invoke(cli, ["dc", "sync", "no-such-name"], env={"OUTPUT": "rich"})
+    assert rich.exit_code == 1
+    assert "Traceback" not in rich.output
+    assert "Discord API returned 400" in rich.output
+
+
+def test_dc_command_reports_missing_token_as_envelope(tmp_path, monkeypatch):
+    from discord_cli.exceptions import NotAuthenticatedError
+
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+
+    @asynccontextmanager
+    async def fake_get_client():
+        raise NotAuthenticatedError("DISCORD_TOKEN is not set.")
+        yield
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+
+    result = CliRunner().invoke(cli, ["dc", "guilds", "--json"])
+
+    assert result.exit_code == 1
+    assert json.loads(result.stdout)["error"]["code"] == "not_authenticated"
+
+
+def test_dc_sync_accepts_stored_channel_name(seeded_db: MessageDB, monkeypatch):
+    seen: list[str] = []
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield object()
+
+    async def fake_fetch_messages(client, channel_id, **kwargs):
+        seen.append(channel_id)
+        return []
+
+    async def fake_context(client, channel_id):
+        return {"channel_name": "general", "guild_name": None, "guild_id": None}
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    monkeypatch.setattr(discord_cmds, "fetch_messages", fake_fetch_messages)
+    monkeypatch.setattr(discord_cmds, "_fetch_channel_context", fake_context)
+
+    result = CliRunner().invoke(cli, ["dc", "sync", "general", "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == ["c-general"]

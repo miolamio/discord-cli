@@ -49,9 +49,10 @@ storage, forum sync and archive from learnerLj; `dc tail --jsonl`; `dc diagnose`
 - `auth.py` serves only `discord auth`: it scans the local storage of Discord and browsers for
   token candidates, `main.py` validates each against `/users/@me`, and `--save` writes `.env` in
   the current directory.
-- `_get` retries HTTP 429 up to three times and then raises `RateLimitError`. Other HTTP errors
-  escape as `httpx.HTTPStatusError`. There is no global error handler, so most `dc` commands show a
-  traceback on a missing token or an HTTP failure; only some paths call `emit_error`.
+- `_get` retries HTTP 429 up to three times and then raises `RateLimitError`; other HTTP errors
+  raise `httpx.HTTPStatusError`. Do not catch these in commands: every `dc` command is an
+  `_ApiCommand` (`discord_group.command_class`), which turns them into the error envelope and
+  exit status 1. The codes are listed in SCHEMA.md.
 - `fetch_messages` pages 100 at a time, either `after` an ID (incremental sync) or `before`
   (history), and returns `message_data.canonicalize_message` results: the `content` column keeps
   the `[attachment: name]` and `[embed: title]` placeholders, while `raw_json` holds the full
@@ -77,7 +78,8 @@ storage, forum sync and archive from learnerLj; `dc tail --jsonl`; `dc diagnose`
   checkpoints with the messages.
 - Channel names resolve only against the local DB (`MessageDB.find_channels`: exact ID, then exact
   name, then substring) through `cli/_channels.py`, and only in `query.py` and `data.py`. The `dc`
-  commands take channel **IDs**: a name given to `dc sync` finds no cursor and triggers a full fetch.
+  commands take channel IDs; `dc history`, `dc sync` and `dc tail` also accept the name of a
+  stored channel through `_channel_id_arg`.
 
 ### Output contract (`cli/_output.py`, `SCHEMA.md`)
 

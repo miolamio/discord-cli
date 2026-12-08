@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import click
+import httpx
 from rich.console import Console
 from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
@@ -25,7 +26,9 @@ from ..client import (
     search_guild_messages,
 )
 from ..attachments import download_attachment
-from ..db import MessageDB, WriteStats
+from ..db import AmbiguousChannelError, ChannelNotFoundError, MessageDB, WriteStats
+from ..exceptions import NotAuthenticatedError, RateLimitError
+from ._channels import resolve_channel_id_or_raise
 from ..message_data import canonicalize_message
 from ._output import (
     emit_error,
@@ -38,10 +41,75 @@ from ._output import (
 console = Console(stderr=True)
 
 
+_HTTP_ERROR_CODES = {401: "invalid_token", 403: "forbidden", 404: "not_found", 400: "bad_request"}
+
+
+def _fail(ctx: click.Context, code: str, message: str, **details) -> None:
+    """End the command with the error envelope, or one line in rich mode."""
+    emitted = emit_error(
+        code,
+        message,
+        as_json=bool(ctx.params.get("as_json")),
+        as_yaml=bool(ctx.params.get("as_yaml")),
+        details=details or None,
+    )
+    if emitted:
+        raise SystemExit(1)
+    raise click.ClickException(message)
+
+
+class _ApiCommand(click.Command):
+    """A `dc` command: Discord and network failures become CLI errors, not tracebacks."""
+
+    def invoke(self, ctx: click.Context):
+        try:
+            return super().invoke(ctx)
+        except NotAuthenticatedError as exc:
+            _fail(ctx, "not_authenticated", str(exc))
+        except RateLimitError as exc:
+            _fail(ctx, "rate_limited", str(exc))
+        except httpx.HTTPStatusError as exc:
+            status = exc.response.status_code
+            path = exc.request.url.path.removeprefix("/api/v10")
+            message = f"Discord API returned {status} for {path}."
+            if status in (400, 404):
+                message += " Check that the ID is numeric and exists."
+            elif status == 403:
+                message += " This account has no access to it."
+            _fail(
+                ctx,
+                _HTTP_ERROR_CODES.get(status, "discord_api_error"),
+                message,
+                status_code=status,
+            )
+        except httpx.RequestError as exc:
+            _fail(ctx, "connection_error", f"Could not reach Discord: {type(exc).__name__}.")
+
+
+def _channel_id_arg(channel: str) -> str:
+    """Accept a stored channel name where a channel ID is expected.
+
+    A name that the local database does not know is passed through unchanged,
+    so the API error names it; an ambiguous one fails here.
+    """
+    if channel.isdigit():
+        return channel
+    with MessageDB() as db:
+        try:
+            return db.resolve_channel(channel)["channel_id"]
+        except ChannelNotFoundError:
+            return channel
+        except AmbiguousChannelError:
+            return resolve_channel_id_or_raise(db, channel)
+
+
 @click.group("dc")
 def discord_group():
     """Discord operations — list servers, fetch history, sync."""
     pass
+
+
+discord_group.command_class = _ApiCommand
 
 
 async def _fetch_channel_context(client, channel_id: str) -> dict[str, str | None]:
@@ -685,7 +753,8 @@ def dc_history(
     as_json: bool,
     as_yaml: bool,
 ):
-    """Fetch historical messages from CHANNEL (channel ID)."""
+    """Fetch historical messages from CHANNEL (an ID, or the name of a stored channel)."""
+    channel = _channel_id_arg(channel)
     if fetch_all and before is not None:
         raise click.UsageError("--all cannot be combined with --before")
     if refresh and not fetch_all:
@@ -879,6 +948,7 @@ def dc_forum_sync(
 @structured_output_options
 def dc_sync(channel: str, limit: int, as_json: bool, as_yaml: bool):
     """Incremental sync — fetch only new messages from CHANNEL."""
+    channel = _channel_id_arg(channel)
 
     async def _run():
         with MessageDB() as db:
@@ -931,6 +1001,7 @@ def dc_tail(
     jsonl: bool,
 ):
     """Tail a channel and follow new messages."""
+    channel = _channel_id_arg(channel)
 
     async def _run():
         with MessageDB() as db:

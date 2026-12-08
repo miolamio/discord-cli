@@ -20,6 +20,22 @@ error:
   message: Channel 'gen' matches multiple local channels.
 ```
 
+## Error codes of `dc` commands
+
+Every `dc` command fails with the error envelope and exit status 1, never with a traceback:
+
+| Code | Meaning |
+| --- | --- |
+| `not_authenticated` | `DISCORD_TOKEN` is not set |
+| `invalid_token` | Discord answered 401 |
+| `forbidden` | Discord answered 403: the account has no access |
+| `not_found`, `bad_request` | Discord answered 404 or 400, usually a wrong ID |
+| `rate_limited` | Still rate limited after the retries |
+| `discord_api_error` | Any other HTTP error; see `details.status_code` |
+| `connection_error` | Discord could not be reached |
+
+`dc history`, `dc sync` and `dc tail` accept a channel ID or the name of a channel already stored locally.
+
 ## Message rows
 
 `search`, `recent` and `today` return message rows with these keys: `id`, `platform`, `guild_id`, `guild_name`, `channel_id`, `channel_name`, `msg_id`, `sender_id`, `sender_name`, `content`, `timestamp`, `reply_to_message_id`. They never include `raw_json`.
