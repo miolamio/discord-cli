@@ -119,6 +119,7 @@ discord timeline --by hour --json
 | `dc search GUILD KEYWORD [-c CHANNEL_ID] [--json]` | Use Discord native search |
 | `dc members GUILD [--max 50] [--json]` | List guild members |
 | `dc info GUILD [--json]` | Show guild info |
+| `dc diagnose GUILD [--json]` | Probe this token's access to a guild and explain failures |
 
 ### Local Query
 

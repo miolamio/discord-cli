@@ -62,6 +62,7 @@ discord dc guilds --yaml     # YAML output
 discord dc channels <GUILD>  # List text channels
 discord dc info <GUILD>      # Server details
 discord dc members <GUILD>   # List members
+discord dc diagnose <GUILD>  # Explain why a guild or its channels are not accessible
 ```
 
 ### Fetching Messages

@@ -734,3 +734,77 @@ def test_dc_tail_jsonl_keeps_baseline_and_diagnostics_off_stdout(tmp_path, monke
     assert "+1 stored" not in result.stdout
     assert "Watching" in result.stderr
     assert "+1 stored" in result.stderr
+
+
+class _DiagnoseResponse:
+    def __init__(self, status_code, payload):
+        self.status_code = status_code
+        self._payload = payload
+
+    def json(self):
+        return self._payload
+
+
+def _diagnose_client(routes):
+    class FakeClient:
+        async def get(self, path):
+            if path not in routes:
+                raise AssertionError(path)
+            return _DiagnoseResponse(*routes[path])
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield FakeClient()
+
+    return fake_get_client
+
+
+def test_dc_diagnose_reports_channels_permission_failure(monkeypatch):
+    routes = {
+        "/users/@me": (200, {"id": "u-1", "username": "alice", "global_name": "Alice"}),
+        "/users/@me/guilds": (200, [{"id": "g-1", "name": "cross-seed"}]),
+        "/guilds/g-1": (200, {"id": "g-1", "name": "cross-seed"}),
+        "/guilds/g-1/members/u-1": (200, {"roles": ["r-1"], "nick": None}),
+        "/guilds/g-1/channels": (403, {"message": "Missing Access"}),
+    }
+    monkeypatch.setattr(discord_cmds, "get_client", _diagnose_client(routes))
+
+    result = CliRunner().invoke(cli, ["dc", "diagnose", "cross-seed", "--json"])
+
+    assert result.exit_code == 0
+    payload = json.loads(result.output)
+    assert payload["ok"] is True
+    data = payload["data"]
+    assert data["resolved_guild"] == {"id": "g-1", "name": "cross-seed", "via": "users/@me/guilds"}
+    assert data["member_probe"] == {"status_code": 200, "role_count": 1, "nick": None}
+    assert data["channels_probe"] == {"status_code": 403}
+    assert any("lacks permission to list guild channels" in hint for hint in data["hints"])
+
+
+def test_dc_diagnose_reports_unknown_guild_name(monkeypatch):
+    routes = {
+        "/users/@me": (200, {"id": "u-1", "username": "alice"}),
+        "/users/@me/guilds": (200, [{"id": "g-1", "name": "Dev"}]),
+    }
+    monkeypatch.setattr(discord_cmds, "get_client", _diagnose_client(routes))
+
+    result = CliRunner().invoke(cli, ["dc", "diagnose", "nowhere", "--json"])
+
+    assert result.exit_code == 0
+    data = json.loads(result.output)["data"]
+    assert data["resolved_guild"]["via"] == "unresolved"
+    assert "guild_probe" not in data
+    assert data["hints"] == ["Guild name did not match any guild returned by /users/@me/guilds."]
+
+
+def test_dc_diagnose_fails_with_error_envelope_on_rejected_token(monkeypatch):
+    routes = {"/users/@me": (401, {"message": "401: Unauthorized"})}
+    monkeypatch.setattr(discord_cmds, "get_client", _diagnose_client(routes))
+
+    result = CliRunner().invoke(cli, ["dc", "diagnose", "Dev", "--json"])
+
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert payload["ok"] is False
+    assert payload["error"]["code"] == "auth_probe_failed"
+    assert payload["error"]["details"]["users_me"] == {"status_code": 401}

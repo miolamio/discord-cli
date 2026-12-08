@@ -27,7 +27,13 @@ from ..client import (
 from ..attachments import download_attachment
 from ..db import MessageDB, WriteStats
 from ..message_data import canonicalize_message
-from ._output import emit_error, emit_structured, structured_output_options
+from ._output import (
+    emit_error,
+    emit_structured,
+    error_payload,
+    structured_output_options,
+    success_payload,
+)
 
 console = Console(stderr=True)
 
@@ -489,6 +495,163 @@ def dc_channels(guild: str, as_json: bool, as_yaml: bool):
 
     console.print(table)
     console.print(f"\nTotal: {len(channels)} text channels")
+
+
+_DIAGNOSE_PROBES = (
+    ("users_me", "/users/@me"),
+    ("users_me_guilds", "/users/@me/guilds"),
+    ("guild_probe", "/guilds/{guild}"),
+    ("member_probe", "/guilds/{guild}/members/{me}"),
+    ("channels_probe", "/guilds/{guild}/channels"),
+    ("sample_channel_probe", "/channels/{sample}"),
+)
+
+
+def _diagnose_hints(report: dict, guild: str, *, matched: bool) -> list[str]:
+    """Turn probe status codes into plain-language hints."""
+    hints: list[str] = []
+    status = {key: (report.get(key) or {}).get("status_code") for key, _ in _DIAGNOSE_PROBES}
+
+    if status["users_me_guilds"] == 200 and not matched:
+        if guild.isdigit():
+            hints.append("Guild ID was not present in /users/@me/guilds for this token.")
+        else:
+            hints.append("Guild name did not match any guild returned by /users/@me/guilds.")
+    if status["guild_probe"] == 403:
+        hints.append("The account sees the guild in /users/@me/guilds but cannot fetch /guilds/{id}.")
+    if status["member_probe"] == 404:
+        hints.append("The account is not a member of the resolved guild.")
+    elif status["member_probe"] == 403:
+        hints.append("The account could not read its own guild member record.")
+    if status["channels_probe"] == 403:
+        hints.append("The account is in the guild but lacks permission to list guild channels.")
+        hints.append("Check the account's roles and the View Channels overrides.")
+    elif status["channels_probe"] == 200 and not report["channels_probe"].get("text_count"):
+        hints.append("Guild channels were visible, but no text-style channels were returned.")
+    return hints
+
+
+@discord_group.command("diagnose")
+@click.argument("guild")
+@structured_output_options
+def dc_diagnose(guild: str, as_json: bool, as_yaml: bool):
+    """Diagnose this token's access to GUILD, probe by probe."""
+    from ..exceptions import NotAuthenticatedError
+
+    async def _probe():
+        report: dict = {"input_guild": guild}
+        async with get_client() as client:
+            me_resp = await client.get("/users/@me")
+            report["users_me"] = {"status_code": me_resp.status_code}
+            if me_resp.status_code != 200:
+                return error_payload(
+                    "auth_probe_failed", "Could not fetch /users/@me.", details=report
+                )
+            me = me_resp.json()
+            me_id = me.get("id", "")
+            report["me"] = {
+                "id": me_id,
+                "username": me.get("username"),
+                "global_name": me.get("global_name"),
+                "bot": me.get("bot", False),
+            }
+
+            guilds_resp = await client.get("/users/@me/guilds")
+            report["users_me_guilds"] = {"status_code": guilds_resp.status_code}
+            guilds: list[dict] = guilds_resp.json() if guilds_resp.status_code == 200 else []
+            if guilds_resp.status_code == 200:
+                report["guild_count"] = len(guilds)
+
+            if guild.isdigit():
+                match = next((g for g in guilds if g["id"] == guild), None)
+            else:
+                match = next((g for g in guilds if guild.lower() in g["name"].lower()), None)
+
+            if match:
+                guild_id = match["id"]
+                via = "users/@me/guilds"
+            else:
+                guild_id = guild if guild.isdigit() else None
+                via = "input" if guild_id else "unresolved"
+            report["resolved_guild"] = {
+                "id": guild_id or "",
+                "name": match.get("name") if match else "",
+                "via": via,
+            }
+
+            if guild_id:
+                guild_resp = await client.get(f"/guilds/{guild_id}")
+                report["guild_probe"] = {"status_code": guild_resp.status_code}
+
+                member_resp = await client.get(f"/guilds/{guild_id}/members/{me_id}")
+                report["member_probe"] = {"status_code": member_resp.status_code}
+                if member_resp.status_code == 200:
+                    member = member_resp.json()
+                    report["member_probe"]["role_count"] = len(member.get("roles", []))
+                    report["member_probe"]["nick"] = member.get("nick")
+
+                channels_resp = await client.get(f"/guilds/{guild_id}/channels")
+                report["channels_probe"] = {"status_code": channels_resp.status_code}
+                if channels_resp.status_code == 200:
+                    channels = channels_resp.json()
+                    text_channels = [ch for ch in channels if ch.get("type") in {0, 5, 15}]
+                    report["channels_probe"]["count"] = len(channels)
+                    report["channels_probe"]["text_count"] = len(text_channels)
+                    if text_channels:
+                        sample = text_channels[0]
+                        sample_resp = await client.get(f"/channels/{sample['id']}")
+                        report["sample_channel_probe"] = {
+                            "status_code": sample_resp.status_code,
+                            "channel_id": sample["id"],
+                            "channel_name": sample.get("name"),
+                        }
+
+            report["hints"] = _diagnose_hints(report, guild, matched=match is not None)
+            return success_payload(report)
+
+    async def _run():
+        try:
+            return await _probe()
+        except NotAuthenticatedError as exc:
+            return error_payload("not_authenticated", str(exc))
+
+    result = asyncio.run(_run())
+
+    if emit_structured(result, as_json=as_json, as_yaml=as_yaml):
+        if not result["ok"]:
+            raise SystemExit(1)
+        return
+
+    if not result["ok"]:
+        console.print(f"[red]{result['error']['message']}[/red]")
+        raise SystemExit(1)
+
+    data = result["data"]
+    resolved = data["resolved_guild"]
+    me = data["me"]
+    table = Table(title="Guild Access Diagnosis", show_header=False)
+    table.add_column("Field", style="bold")
+    table.add_column("Value")
+    name = me.get("global_name") or me.get("username") or "?"
+    table.add_row("Me", f"{name} (@{me.get('username', '?')}, {me.get('id')})")
+    table.add_row(
+        "Guild",
+        f"{resolved['name'] or guild} ({resolved['id'] or 'unresolved'}, via {resolved['via']})",
+    )
+    for key, label in _DIAGNOSE_PROBES:
+        probe = data.get(key)
+        if not probe:
+            continue
+        extra = ""
+        if key == "channels_probe" and probe["status_code"] == 200:
+            extra = f" ({probe['text_count']} text of {probe['count']} total)"
+        if key == "sample_channel_probe":
+            extra = f" (#{probe.get('channel_name')} / {probe['channel_id']})"
+        table.add_row(label, f"{probe['status_code']}{extra}")
+    console.print(table)
+
+    for hint in data["hints"]:
+        console.print(f"- {hint}")
 
 
 @discord_group.command("history")

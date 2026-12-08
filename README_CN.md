@@ -117,6 +117,7 @@ discord timeline --by hour --json
 | `dc search GUILD KEYWORD [-c CHANNEL_ID] [--json]` | 使用 Discord 原生搜索 |
 | `dc members GUILD [--max 50] [--json]` | 列出 guild 成员 |
 | `dc info GUILD [--json]` | 查看 guild 详情 |
+| `dc diagnose GUILD [--json]` | 逐项探测当前 token 对 guild 的访问权限并给出原因提示 |
 
 ### 本地查询
 
