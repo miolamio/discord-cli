@@ -90,8 +90,9 @@ storage, forum sync and archive from learnerLj; `dc tail --jsonl`; `dc diagnose`
 - `emit_structured` wraps data as `{ok: true, schema_version: "1", data}`. `emit_error` prints
   `{ok: false, schema_version, error: {code, message, details?}}` on stdout, and the command then
   exits with status 1. Exit codes are only 0 and 1.
-- Exceptions to the contract: `export` streams a bare list with no envelope; `purge` has no
-  structured output; `dc sync-all` has no `--json`/`--yaml` flags; `dc tail --jsonl` is a
+- `export -f json|yaml` streams the success envelope by hand (`data._write_messages`), to stdout
+  and to the `-o` file alike; `-f text` has no envelope.
+- Exceptions to the contract: `purge` has no structured output; `dc sync-all` has no `--json`/`--yaml` flags; `dc tail --jsonl` is a
   streaming protocol with its own per-line schema.
 
 ## Tests

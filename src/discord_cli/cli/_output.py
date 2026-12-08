@@ -11,7 +11,7 @@ import click
 import yaml
 
 _OUTPUT_ENV = "OUTPUT"
-_SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "1"
 
 
 def default_structured_format(*, as_json: bool, as_yaml: bool) -> str | None:
@@ -70,7 +70,7 @@ def success_payload(data: Any) -> dict[str, Any]:
     """Wrap structured success data in the shared agent schema."""
     return {
         "ok": True,
-        "schema_version": _SCHEMA_VERSION,
+        "schema_version": SCHEMA_VERSION,
         "data": data,
     }
 
@@ -85,14 +85,14 @@ def error_payload(code: str, message: str, *, details: Any | None = None) -> dic
         error["details"] = details
     return {
         "ok": False,
-        "schema_version": _SCHEMA_VERSION,
+        "schema_version": SCHEMA_VERSION,
         "error": error,
     }
 
 
 def _normalize_success_payload(data: Any) -> Any:
     """Wrap plain structured data in the shared agent success schema."""
-    if isinstance(data, dict) and data.get("schema_version") == _SCHEMA_VERSION and "ok" in data:
+    if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION and "ok" in data:
         return data
     return success_payload(data)
 

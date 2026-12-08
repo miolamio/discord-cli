@@ -1,19 +1,21 @@
 """Data commands — export, purge."""
 
 import json
-import os
-import sys
 from collections.abc import Iterable
 from itertools import chain
 from typing import TextIO
 
 import click
-import yaml
 from rich.console import Console
 
 from ..db import MessageDB
 from ._channels import resolve_channel_id_or_raise
-from ._output import default_structured_format, error_payload
+from ._output import (
+    SCHEMA_VERSION,
+    default_structured_format,
+    dump_structured,
+    error_payload,
+)
 
 console = Console(stderr=True)
 
@@ -31,28 +33,30 @@ def _decode_raw_json(messages: Iterable[dict]) -> Iterable[dict]:
 
 
 def _write_messages(stream: TextIO, messages: Iterable[dict], fmt: str) -> int:
+    """Stream rows as text, or as the success envelope with the rows under data."""
     count = 0
 
     if fmt == "json":
-        stream.write("[")
+        stream.write(f'{{\n  "ok": true,\n  "schema_version": "{SCHEMA_VERSION}",\n  "data": [')
         for message in _decode_raw_json(messages):
             rendered = json.dumps(message, ensure_ascii=False, indent=2, default=str)
-            rendered = "\n".join(f"  {line}" for line in rendered.splitlines())
+            # Not splitlines(): it also breaks on U+2028 and U+0085 inside strings.
+            rendered = "\n".join(f"    {line}" for line in rendered.split("\n"))
             stream.write(("\n" if count == 0 else ",\n") + rendered)
             count += 1
-        stream.write("\n]" if count else "]")
+        stream.write("\n  ]\n}\n" if count else "]\n}\n")
         return count
 
     if fmt == "yaml":
-        for message in _decode_raw_json(messages):
-            stream.write(
-                yaml.safe_dump(
-                    [message],
-                    allow_unicode=True,
-                    sort_keys=False,
-                    default_flow_style=False,
-                )
-            )
+        header = dump_structured({"ok": True, "schema_version": SCHEMA_VERSION}, fmt="yaml")
+        rows = _decode_raw_json(messages)
+        first = next(rows, None)
+        if first is None:
+            stream.write(header + "data: []\n")
+            return 0
+        stream.write(header + "data:\n")
+        for message in chain((first,), rows):
+            stream.write(dump_structured([message], fmt="yaml"))
             count += 1
         return count
 
@@ -75,18 +79,26 @@ def data_group():
 
 @data_group.command("export")
 @click.argument("channel")
-@click.option("-f", "--format", "fmt", type=click.Choice(["text", "json", "yaml"]), default="text")
+@click.option(
+    "-f",
+    "--format",
+    "fmt",
+    type=click.Choice(["text", "json", "yaml"]),
+    help="Default: text, or the structured default (YAML) when stdout is piped",
+)
 @click.option("-o", "--output", "output_file", help="Output file path")
 @click.option("--hours", type=int, help="Only export last N hours")
-def export(channel: str, fmt: str, output_file: str | None, hours: int | None):
-    """Export messages from CHANNEL to text or JSON."""
-    auto_yaml = (
-        fmt == "text"
-        and output_file is None
-        and os.getenv("OUTPUT", "auto").strip().lower() != "rich"
-        and not sys.stdout.isatty()
-    )
-    effective_fmt = "yaml" if auto_yaml else fmt
+def export(channel: str, fmt: str | None, output_file: str | None, hours: int | None):
+    """Export messages from CHANNEL as text, JSON or YAML.
+
+    JSON and YAML use the {ok, schema_version, data} envelope, on stdout and in a file.
+    """
+    if fmt is None:
+        # No explicit format: a file gets text, stdout follows OUTPUT and the TTY.
+        structured = (
+            None if output_file else default_structured_format(as_json=False, as_yaml=False)
+        )
+        fmt = structured or "text"
 
     with MessageDB() as db:
         channel_id = resolve_channel_id_or_raise(db, channel)
@@ -100,27 +112,9 @@ def export(channel: str, fmt: str, output_file: str | None, hours: int | None):
         first = next(messages, None)
 
         if first is None:
-            structured_fmt = (
-                fmt
-                if fmt in {"json", "yaml"}
-                else default_structured_format(as_json=False, as_yaml=False)
-            )
-            if structured_fmt in {"json", "yaml"} and output_file is None:
-                click.echo(
-                    json.dumps(
-                        error_payload("no_messages", f"No messages found for '{channel}'."),
-                        ensure_ascii=False,
-                        indent=2,
-                        default=str,
-                    )
-                    if structured_fmt == "json"
-                    else yaml.safe_dump(
-                        error_payload("no_messages", f"No messages found for '{channel}'."),
-                        allow_unicode=True,
-                        sort_keys=False,
-                        default_flow_style=False,
-                    )
-                )
+            if fmt in {"json", "yaml"} and output_file is None:
+                payload = error_payload("no_messages", f"No messages found for '{channel}'.")
+                click.echo(dump_structured(payload, fmt=fmt))
                 raise SystemExit(1) from None
             console.print(f"[yellow]No messages found for '{channel}'.[/yellow]")
             return
@@ -128,10 +122,10 @@ def export(channel: str, fmt: str, output_file: str | None, hours: int | None):
         rows = chain((first,), messages)
         if output_file:
             with open(output_file, "w", encoding="utf-8") as stream:
-                count = _write_messages(stream, rows, effective_fmt)
+                count = _write_messages(stream, rows, fmt)
             console.print(f"[green]✓[/green] Exported {count} messages to {output_file}")
         else:
-            _write_messages(click.get_text_stream("stdout"), rows, effective_fmt)
+            _write_messages(click.get_text_stream("stdout"), rows, fmt)
 
 
 @data_group.command("purge")

@@ -155,8 +155,9 @@ def test_export_requests_all_matching_messages(seeded_db: MessageDB, tmp_path, m
     )
 
     assert result.exit_code == 0
-    rows = json.loads(output.read_text(encoding="utf-8"))
-    assert [row["msg_id"] for row in rows] == ["100", "101"]
+    payload = json.loads(output.read_text(encoding="utf-8"))
+    assert payload["ok"] is True
+    assert [row["msg_id"] for row in payload["data"]] == ["100", "101"]
     assert observed_limits == [None]
 
 
@@ -164,16 +165,33 @@ def test_export_json_streams_to_stdout(seeded_db: MessageDB):
     result = CliRunner().invoke(cli, ["export", "c-general", "--format", "json"])
 
     assert result.exit_code == 0
-    rows = json.loads(result.stdout)
-    assert [row["msg_id"] for row in rows] == ["100", "101"]
+    payload = json.loads(result.stdout)
+    assert list(payload) == ["ok", "schema_version", "data"]
+    assert payload["ok"] is True
+    assert payload["schema_version"] == "1"
+    assert [row["msg_id"] for row in payload["data"]] == ["100", "101"]
 
 
 def test_export_yaml_streams_to_stdout(seeded_db: MessageDB):
     result = CliRunner().invoke(cli, ["export", "c-general", "--format", "yaml"])
 
     assert result.exit_code == 0
-    rows = yaml.safe_load(result.stdout)
-    assert [row["msg_id"] for row in rows] == ["100", "101"]
+    payload = yaml.safe_load(result.stdout)
+    assert list(payload) == ["ok", "schema_version", "data"]
+    assert payload["ok"] is True
+    assert payload["schema_version"] == "1"
+    assert [row["msg_id"] for row in payload["data"]] == ["100", "101"]
+
+
+def test_export_piped_text_defaults_to_yaml_envelope(seeded_db: MessageDB, monkeypatch):
+    monkeypatch.setenv("OUTPUT", "auto")
+
+    result = CliRunner().invoke(cli, ["export", "c-general"])
+
+    assert result.exit_code == 0
+    payload = yaml.safe_load(result.stdout)
+    assert payload["ok"] is True
+    assert [row["msg_id"] for row in payload["data"]] == ["100", "101"]
 
 
 def test_export_text_streams_to_stdout(seeded_db: MessageDB, monkeypatch):
@@ -287,6 +305,50 @@ def test_query_rows_omit_raw_json_and_export_decodes_it(seeded_db: MessageDB):
         assert rows and all(set(row) == row_keys for row in rows)
     assert all(set(row) == row_keys for row in seeded_db.get_today())
 
-    exported = json.loads(runner.invoke(cli, ["export", "general", "-f", "json"]).stdout)
+    exported = json.loads(runner.invoke(cli, ["export", "general", "-f", "json"]).stdout)["data"]
     assert exported
     assert all(row["raw_json"] == {"content": "hi", "embeds": []} for row in exported)
+
+
+def test_export_envelope_matches_shared_serializer_for_awkward_text(
+    seeded_db: MessageDB, tmp_path
+):
+    from discord_cli.cli._output import dump_structured, success_payload
+
+    text = "line one\nline two\u2028sep\u2029para\u0085nel \u4f60\u597d \U0001f528 - not: a list"
+    seeded_db.conn.execute("UPDATE messages SET content = ?, raw_json = ?", (text, '{"a": [1]}'))
+    seeded_db.conn.commit()
+    runner = CliRunner()
+
+    for fmt, load in (("json", json.loads), ("yaml", yaml.safe_load)):
+        output = tmp_path / f"messages.{fmt}"
+        stdout = runner.invoke(cli, ["export", "c-general", "-f", fmt]).stdout
+        to_file = runner.invoke(cli, ["export", "c-general", "-f", fmt, "-o", str(output)])
+
+        assert to_file.exit_code == 0
+        assert output.read_text(encoding="utf-8") == stdout
+        payload = load(stdout)
+        assert payload["ok"] is True
+        assert [row["raw_json"] for row in payload["data"]] == [{"a": [1]}, {"a": [1]}]
+        if fmt == "json":  # YAML folds U+0085 on load, so compare bytes for JSON only
+            assert [row["content"] for row in payload["data"]] == [text, text]
+            assert stdout == dump_structured(success_payload(payload["data"]), fmt=fmt) + "\n"
+
+
+def test_export_explicit_text_stays_text_when_piped(seeded_db: MessageDB, monkeypatch):
+    monkeypatch.setenv("OUTPUT", "auto")
+
+    result = CliRunner().invoke(cli, ["export", "c-general", "-f", "text"])
+
+    assert result.exit_code == 0
+    assert result.stdout.startswith("[2026-")
+    assert "first message" in result.stdout
+
+
+def test_export_without_format_follows_output_env(seeded_db: MessageDB, monkeypatch):
+    monkeypatch.setenv("OUTPUT", "json")
+
+    result = CliRunner().invoke(cli, ["export", "c-general"])
+
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)["data"][0]["msg_id"] == "100"

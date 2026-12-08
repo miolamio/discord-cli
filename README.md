@@ -153,7 +153,7 @@ Each stdout line is a versioned `message` object containing message, channel, se
 ## Behavior Notes
 
 - Most top-level query commands read from local SQLite, not directly from Discord.
-- `export` streams all matching SQLite rows in chronological order without loading the complete result into memory.
+- `export` streams all matching SQLite rows in chronological order without loading the complete result into memory. With `-f json` or `-f yaml` the rows are under `data` in the standard envelope, so read them with `jq '.data[]'`.
 - `history --all` and `forum-sync` persist every 100-message page before advancing the cursor. Completion requires explicit empty responses at both history and current boundaries.
 - `sync-all` intentionally skips Forum parents; use `forum-posts` or `forum-sync` for type `15` channels.
 - Attachment signed query parameters are used only for download and are not persisted. CDN downloads use a separate client without Discord authorization or cookies.

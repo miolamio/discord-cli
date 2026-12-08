@@ -40,7 +40,7 @@ Every `dc` command fails with the error envelope and exit status 1, never with a
 
 `search`, `recent` and `today` return message rows with these keys: `id`, `platform`, `guild_id`, `guild_name`, `channel_id`, `channel_name`, `msg_id`, `sender_id`, `sender_name`, `content`, `timestamp`, `reply_to_message_id`. They never include `raw_json`.
 
-`export -f json|yaml` returns the full stored row, with `raw_json` as an object (`null` for rows stored before lossless storage).
+`export -f json|yaml` uses the success envelope, on stdout and in the `-o` file alike: `data` is the list of full stored rows in chronological order, with `raw_json` as an object (`null` for rows stored before lossless storage). The document is streamed row by row. `export -f text` is always plain text with no envelope. Without `-f`, a file written with `-o` is text, and stdout follows the usual rule (`OUTPUT`, then YAML when stdout is not a TTY, else text). With no matching messages, structured output on stdout is the error envelope with code `no_messages` and exit status 1.
 
 ## Tail JSON Lines
 

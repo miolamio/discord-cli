@@ -151,7 +151,7 @@ stdout 的每一行都是带版本的 `message` 对象，包含消息、频道�
 ## 行为说明
 
 - 大多数顶层查询命令读的是本地 SQLite，不是每次都直接查 Discord
-- `export` 按时间升序流式输出全部匹配的 SQLite 记录，不会把完整结果一次载入内存
+- `export` 按时间升序流式输出全部匹配的 SQLite 记录，不会把完整结果一次载入内存；使用 `-f json` 或 `-f yaml` 时，记录位于标准信封的 `data` 字段下（可用 `jq '.data[]'` 读取）
 - `history --all` 和 `forum-sync` 每取得 100 条就先落库再推进游标；历史端与最新端都取得明确空响应后才标记边界完成
 - `sync-all` 有意跳过 type `15` Forum；Forum 使用 `forum-posts` 或 `forum-sync`
 - 附件短期签名 query 只用于下载，不进入 SQLite；CDN 下载使用不带 Discord Authorization 和 cookie 的独立客户端
