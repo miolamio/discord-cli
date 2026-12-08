@@ -33,6 +33,7 @@ discord-cli 通过 Discord HTTP API 访问你本机登录态里的 **user token*
 - `discord dc sync-all` 会直接从 API 发现可访问的文字频道，空库也能冷启动
 - 查询命令支持 `--json`，方便脚本和 AI agent 调用
 - `timeline --json` 提供机器可读的活跃度数据
+- `discord dc tail --jsonl` 以每行一个 JSON 对象的形式流式输出完整消息正文
 - 结构化输出协议见 [SCHEMA.md](./SCHEMA.md)
 
 > **AI Agent 提示：** 需要结构化输出时始终使用 `--json`，不要解析默认的富文本显示。用 `-n` 控制返回数量。
@@ -110,7 +111,7 @@ discord timeline --by hour --json
 | `dc history CHANNEL --all [--refresh] [--attachments-dir DIR]` | 不设总条数上限，逐页到达历史端后再同步到当前端 |
 | `dc sync CHANNEL [-n 5000]` | 增量同步单个频道 |
 | `dc sync-all [-n 5000]` | 自动发现并同步可访问的文字频道 |
-| `dc tail CHANNEL [--once]` | 像 `tail -f` 一样轮询新消息 |
+| `dc tail CHANNEL [--once] [--jsonl]` | 像 `tail -f` 一样轮询新消息 |
 | `dc forum-posts FORUM [--json]` | 发现 active 和全部 archived public Forum threads，不写 SQLite |
 | `dc forum-sync FORUM [--refresh] [--attachments-dir DIR] [--json]` | 发现并串行同步 Forum 的全部 public threads；可从头重扫每个 thread |
 | `dc search GUILD KEYWORD [-c CHANNEL_ID] [--json]` | 使用 Discord 原生搜索 |
@@ -135,6 +136,16 @@ discord timeline --by hour --json
 | `export CHANNEL [-f text\|json\|yaml] [-o FILE] [--hours N]` | 流式导出全部匹配的本地消息 |
 | `archive TARGET -o OUTPUT_DIR [--json]` | 原子发布 channel/thread/Forum 无损归档到 `OUTPUT_DIR/current` |
 | `purge CHANNEL [-y]` | 删除某个频道的本地缓存 |
+
+## JSON Lines 流
+
+其他程序需要消费实时消息时使用 `--jsonl`：
+
+```bash
+discord dc tail <channel_id> -n 0 --jsonl
+```
+
+stdout 的每一行都是带版本的 `message` 对象，包含消息、频道、作者、时间以及可为空的 guild/channel 上下文字段。`content` 是完整 Discord 消息正文，不包含附件或 embed 占位符。Watching、存储、警告和错误诊断仍写入 stderr，因此 stdout 不受 Rich 格式或终端折行影响，可以直接按 JSON Lines 解析。
 
 ## 行为说明
 
