@@ -326,7 +326,10 @@ async def _sync_target_all(
             history_complete=0,
         )
 
-    newest = db.get_last_msg_id(target_id)
+    # Resume from the last confirmed boundary: rows stored by tail or sync may
+    # sit beyond a gap, so the highest stored ID is not a safe cursor.
+    state = db.get_sync_state(target_id) or {}
+    newest = state.get("newest_message_id") or db.get_last_msg_id(target_id)
     current_boundary = False
     while True:
         messages = await fetch_messages(client, target_id, limit=100, after=newest)
@@ -517,6 +520,8 @@ def _diagnose_hints(report: dict, guild: str, *, matched: bool) -> list[str]:
             hints.append("Guild ID was not present in /users/@me/guilds for this token.")
         else:
             hints.append("Guild name did not match any guild returned by /users/@me/guilds.")
+    if not matched:
+        return hints
     if status["guild_probe"] == 403:
         hints.append("The account sees the guild in /users/@me/guilds but cannot fetch /guilds/{id}.")
     if status["member_probe"] == 404:

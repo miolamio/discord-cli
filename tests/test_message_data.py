@@ -163,3 +163,23 @@ def test_derive_reaction_rows_uses_message_observation_time():
             "observed_at": "2026-07-29T00:30:00+00:00",
         }
     ]
+
+
+def test_canonicalize_message_keeps_message_text_byte_for_byte():
+    signed = "https://cdn.discordapp.com/attachments/1/2/a.png?ex=66aa&is=66bb&hm=deadbeef"
+    raw = {
+        "id": "1",
+        "channel_id": "c-1",
+        "author": {"id": "u-1", "username": "alice"},
+        "content": f"{signed} check this out",
+        "timestamp": "2026-03-10T05:00:00+00:00",
+        "embeds": [{"description": f"{signed} Tom & Jerry", "url": signed}],
+    }
+
+    message = canonicalize_message(raw, {"channel_id": "c-1"})
+
+    assert message["raw_json"]["content"] == f"{signed} check this out"
+    assert message["raw_json"]["embeds"][0]["description"] == f"{signed} Tom & Jerry"
+    assert message["raw_json"]["embeds"][0]["url"] == (
+        "https://cdn.discordapp.com/attachments/1/2/a.png"
+    )

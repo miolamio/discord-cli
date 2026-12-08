@@ -808,3 +808,62 @@ def test_dc_diagnose_fails_with_error_envelope_on_rejected_token(monkeypatch):
     assert payload["ok"] is False
     assert payload["error"]["code"] == "auth_probe_failed"
     assert payload["error"]["details"]["users_me"] == {"status_code": 401}
+
+
+def test_dc_diagnose_does_not_claim_membership_for_unlisted_guild_id(monkeypatch):
+    routes = {
+        "/users/@me": (200, {"id": "u-1", "username": "alice"}),
+        "/users/@me/guilds": (200, [{"id": "1", "name": "Dev"}]),
+        "/guilds/999": (403, {}),
+        "/guilds/999/members/u-1": (403, {}),
+        "/guilds/999/channels": (403, {}),
+    }
+    monkeypatch.setattr(discord_cmds, "get_client", _diagnose_client(routes))
+
+    result = CliRunner().invoke(cli, ["dc", "diagnose", "999", "--json"])
+
+    assert result.exit_code == 0
+    data = json.loads(result.output)["data"]
+    assert data["hints"] == ["Guild ID was not present in /users/@me/guilds for this token."]
+
+
+def test_full_scan_resumes_forward_from_confirmed_boundary_not_highest_stored_id(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+    forward_cursors: list[str | None] = []
+
+    async def fake_fetch_messages(client, channel_id, *, limit, after=None, before=None):
+        if after is not None:
+            forward_cursors.append(after)
+        return []
+
+    monkeypatch.setattr(discord_cmds, "fetch_messages", fake_fetch_messages)
+
+    with MessageDB() as db:
+        db.update_sync_state(
+            "c-1", "channel", history_before="50", history_complete=1, newest_message_id="100"
+        )
+        # Stored by `dc tail` after a gap: must not become the scan cursor.
+        db.insert_batch(
+            [
+                {
+                    "msg_id": "900",
+                    "channel_id": "c-1",
+                    "content": "late",
+                    "timestamp": datetime(2026, 3, 10, 5, 0, tzinfo=timezone.utc),
+                }
+            ]
+        )
+        asyncio.run(
+            discord_cmds._sync_target_all(
+                None,
+                db,
+                "c-1",
+                target_kind="channel",
+                context={},
+                attachments_dir=None,
+            )
+        )
+
+    assert forward_cursors == ["100"]

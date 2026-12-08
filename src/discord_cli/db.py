@@ -253,6 +253,11 @@ class MessageDB:
             )
             return "inserted"
 
+        # A failed context lookup yields None; never let it erase stored names.
+        for column in ("guild_id", "guild_name", "channel_name"):
+            if values[column] is None:
+                values[column] = existing[column]
+
         semantic_columns = [column for column in columns if column != "last_fetched_at"]
         changed = any(existing[column] != values[column] for column in semantic_columns)
         update_columns = columns if changed else ["last_fetched_at"]
@@ -631,6 +636,9 @@ class MessageDB:
         cursor = self.conn.execute(
             "DELETE FROM messages WHERE channel_id = ?", (channel_id,)
         )
+        # Drop the scan checkpoints too, or the next full scan would trust them.
+        self.conn.execute("DELETE FROM attachments WHERE channel_id = ?", (channel_id,))
+        self.conn.execute("DELETE FROM sync_state WHERE target_id = ?", (channel_id,))
         self.conn.commit()
         return cursor.rowcount
 

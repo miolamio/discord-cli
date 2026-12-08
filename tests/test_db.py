@@ -318,3 +318,42 @@ def test_get_last_msg_id_compares_snowflakes_numerically(tmp_path, monkeypatch):
 
 def test_get_last_msg_id_returns_none_for_unknown_channel(seeded_db: MessageDB):
     assert seeded_db.get_last_msg_id("c-nonexistent") is None
+
+
+def _context_message(**overrides):
+    message = {
+        "msg_id": "500",
+        "channel_id": "c-1",
+        "guild_id": "g-1",
+        "guild_name": "Dev",
+        "channel_name": "general",
+        "sender_name": "Alice",
+        "content": "hello",
+        "timestamp": datetime(2026, 3, 10, 1, 0, tzinfo=timezone.utc),
+    }
+    message.update(overrides)
+    return message
+
+
+def test_refetch_without_context_keeps_stored_guild_and_channel_names(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+    with MessageDB() as db:
+        db.insert_batch([_context_message()])
+        db.insert_batch(
+            [_context_message(guild_id=None, guild_name=None, channel_name=None, content="edited")]
+        )
+
+        row = db.conn.execute("SELECT * FROM messages WHERE msg_id = '500'").fetchone()
+
+    assert row["content"] == "edited"
+    assert (row["guild_id"], row["guild_name"], row["channel_name"]) == ("g-1", "Dev", "general")
+
+
+def test_delete_channel_drops_scan_checkpoints(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+    with MessageDB() as db:
+        db.insert_batch([_context_message()])
+        db.update_sync_state("c-1", "channel", history_complete=1, newest_message_id="500")
+
+        assert db.delete_channel("c-1") == 1
+        assert db.get_sync_state("c-1") is None

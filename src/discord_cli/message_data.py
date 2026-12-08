@@ -21,6 +21,9 @@ _BARE_URL_TRAILING = ".,;:!?)]}"
 
 def is_discord_attachment_url(value: str) -> bool:
     """Return whether value is an allowed Discord attachment CDN URL."""
+    if any(char.isspace() for char in value):
+        # Prose that merely starts with a CDN link is not a URL.
+        return False
     try:
         parsed = urlsplit(value)
         hostname = parsed.hostname
@@ -50,7 +53,11 @@ def canonicalize_attachment_url(value: str) -> str:
 
 def _canonicalize_nested(value: Any) -> Any:
     if isinstance(value, dict):
-        return {key: _canonicalize_nested(item) for key, item in value.items()}
+        # Message text is evidence: keep it byte for byte, signed links included.
+        return {
+            key: item if key == "content" and isinstance(item, str) else _canonicalize_nested(item)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
         return [_canonicalize_nested(item) for item in value]
     if isinstance(value, str):

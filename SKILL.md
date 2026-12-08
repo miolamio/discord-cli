@@ -73,6 +73,7 @@ discord dc history <CHANNEL_ID> --all --refresh --json  # Lossless full rescan
 discord dc sync <CHANNEL_ID>              # Incremental sync
 discord dc sync-all                       # Sync all known channels
 discord dc tail <CHANNEL_ID> -n 20        # Follow new messages live
+discord dc tail <CHANNEL_ID> -n 0 --jsonl # Stream new messages as JSON Lines
 discord dc search <GUILD> "keyword"       # Native Discord search
 ```
 

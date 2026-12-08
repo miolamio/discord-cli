@@ -12,18 +12,25 @@ Run a single test with `uv run python -m pytest tests/test_db.py::test_name`.
 ## Architecture
 
 `discord` is a local-first Discord client: it pulls messages from the Discord API with a **user
-token** into one SQLite table, and most commands then read only that table.
+token** into SQLite, and most commands then read only that database. It is read-only towards
+Discord by decision: every API call is a GET. Do not add commands that post, edit or delete.
 
 ```
 discord auth --save  ->  DISCORD_TOKEN in ./.env
 discord dc history|sync|sync-all|tail  ->  client.fetch_messages  ->  MessageDB.insert_batch
 discord search|recent|today|top|timeline|stats  ->  MessageDB only (no network)
-discord export|purge  ->  resolve channel in DB, then read or delete
+discord dc forum-sync FORUM  ->  discover threads, then the full scan per thread
+discord export|purge|archive  ->  resolve channel in DB, then read, delete or write an archive
 ```
+
+This fork is upstream `jackwener/discord-cli` plus work merged from community forks (lossless
+storage, forum sync and archive from learnerLj; `dc tail --jsonl`; `dc diagnose`). The remotes are
+`origin` (this fork) and `upstream`.
 
 ### Command registration (`cli/main.py`)
 
-- `auth`, `status` and `whoami` are defined in `main.py` itself.
+- `auth`, `status` and `whoami` are defined in `main.py` itself; `archive` comes from
+  `cli/archive.py`.
 - `discord_group` is mounted as the `dc` subgroup. A new API command needs
   `@discord_group.command`.
 - `query_group` and `data_group` are containers only: a loop at the bottom of `main.py` copies
@@ -46,21 +53,28 @@ discord export|purge  ->  resolve channel in DB, then read or delete
   escape as `httpx.HTTPStatusError`. There is no global error handler, so most `dc` commands show a
   traceback on a missing token or an HTTP failure; only some paths call `emit_error`.
 - `fetch_messages` pages 100 at a time, either `after` an ID (incremental sync) or `before`
-  (history). Attachments and embeds are flattened into `content` as `[attachment: name]` and
-  `[embed: title]`.
+  (history), and returns `message_data.canonicalize_message` results: the `content` column keeps
+  the `[attachment: name]` and `[embed: title]` placeholders, while `raw_json` holds the full
+  Discord message. Signed CDN parameters are stripped from URL fields but message text is kept
+  byte for byte.
+- `discover_forum_threads` lists a forum's active and archived public threads; a thread is then
+  synced like a channel, with its ID as `channel_id`.
 
 ### Storage (`db.py`)
 
-- One table, `messages`, unique on `(platform, channel_id, msg_id)`, created with
-  `CREATE TABLE IF NOT EXISTS` on every open. There are no migrations and no FTS: search is
-  `content LIKE '%kw%'`.
+- Tables: `messages` (unique on `(platform, channel_id, msg_id)`), `attachments`, `threads` and
+  `sync_state` (checkpoints for `dc history --all` and `dc forum-sync`). Every open runs
+  `CREATE TABLE IF NOT EXISTS` plus an additive `ALTER TABLE ADD COLUMN` migration, so an
+  upstream v0.2.8 database keeps working. There is no FTS: search is `content LIKE '%kw%'`.
 - The DB is `$DB_PATH`, or `messages.db` under `$DATA_DIR`, or under the platform data directory
   (`~/Library/Application Support/discord-cli` on macOS).
-- `insert_batch` uses `INSERT OR IGNORE` and returns the number of new rows. It logs and returns 0
-  on `sqlite3.Error` instead of raising.
-- `msg_id` is TEXT and `timestamp` is an ISO string; both are compared as strings
-  (`MAX(msg_id)` gives the sync cursor, and time filters compare against UTC cutoffs). Store
-  timestamps in UTC.
+- `insert_batch` is an upsert: a re-fetched message updates its row, but a `None` guild or
+  channel name never overwrites a stored one. It returns the number of new rows.
+- `msg_id` is TEXT: compare it with `CAST(msg_id AS INTEGER)`, as `get_last_msg_id` does.
+  `timestamp` is an ISO string compared as text against UTC cutoffs, so store timestamps in UTC.
+- The full scan resumes forward from `sync_state.newest_message_id`, not from the highest stored
+  ID, because `dc tail` and `dc sync` can store rows beyond a gap. `delete_channel` clears the
+  checkpoints with the messages.
 - Channel names resolve only against the local DB (`MessageDB.find_channels`: exact ID, then exact
   name, then substring) through `cli/_channels.py`, and only in `query.py` and `data.py`. The `dc`
   commands take channel **IDs**: a name given to `dc sync` finds no cursor and triggers a full fetch.
@@ -74,9 +88,9 @@ discord export|purge  ->  resolve channel in DB, then read or delete
 - `emit_structured` wraps data as `{ok: true, schema_version: "1", data}`. `emit_error` prints
   `{ok: false, schema_version, error: {code, message, details?}}` on stdout, and the command then
   exits with status 1. Exit codes are only 0 and 1.
-- Exceptions to the contract: `export` builds its own JSON and YAML with no envelope and, without
-  `-o`, prints through the stderr console; `purge` has no structured output; `dc tail` and
-  `dc sync-all` have no `--json`/`--yaml` flags.
+- Exceptions to the contract: `export` streams a bare list with no envelope; `purge` has no
+  structured output; `dc sync-all` has no `--json`/`--yaml` flags; `dc tail --jsonl` is a
+  streaming protocol with its own per-line schema.
 
 ## Tests
 
