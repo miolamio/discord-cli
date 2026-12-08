@@ -94,3 +94,5 @@ discovery checkpoints are stored in `sync_state`.
 The manifest is `completed` only when message boundaries, raw data, row counts,
 and attachment evidence all pass. Missing or external attachment files, failed
 threads, incomplete cursors, or legacy `raw_json = NULL` rows produce `partial`.
+A channel or thread that was scanned to both boundaries and holds no messages counts
+as complete.

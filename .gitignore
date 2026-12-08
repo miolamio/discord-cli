@@ -8,3 +8,6 @@ data/
 *.db-*
 .pytest_cache/
 dist/
+
+# Local working files
+.dev/

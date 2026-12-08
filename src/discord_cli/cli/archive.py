@@ -134,28 +134,28 @@ def _attachment_status(
     return portable, valid, failures
 
 
+def _target_synced(db: MessageDB, target_id: str) -> bool:
+    """True when the full scan of one channel or thread reached both boundaries."""
+    state = db.get_sync_state(target_id)
+    if not (
+        state
+        and state["history_complete"]
+        and state["last_synced_at"]
+        and not state["last_error"]
+    ):
+        return False
+    # A target with no messages has no newest ID to record; that is still complete.
+    return bool(state["newest_message_id"]) or db.count(target_id) == 0
+
+
 def _sync_complete(db: MessageDB, target: str, target_kind: str) -> bool:
     if target_kind != "forum":
-        state = db.get_sync_state(target)
-        return bool(
-            state
-            and state["history_complete"]
-            and state["newest_message_id"]
-            and state["last_synced_at"]
-            and not state["last_error"]
-        )
+        return _target_synced(db, target)
     forum_state = db.get_sync_state(target)
     if not forum_state or not forum_state["discovery_complete"]:
         return False
     threads = db.list_threads(target)
-    return bool(threads) and all(
-        (state := db.get_sync_state(thread["thread_id"]))
-        and state["history_complete"]
-        and state["newest_message_id"]
-        and state["last_synced_at"]
-        and not state["last_error"]
-        for thread in threads
-    )
+    return bool(threads) and all(_target_synced(db, thread["thread_id"]) for thread in threads)
 
 
 @click.command("archive")

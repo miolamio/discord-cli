@@ -91,3 +91,84 @@ def test_archive_publishes_complete_lossless_generation(tmp_path, monkeypatch):
     assert manifest["counts"]["messages"] == 1
     assert manifest["counts"]["attachments"] == 1
     assert payload["generation"] == generation.name
+
+
+def _thread(thread_id: str, message_count: int) -> dict:
+    return {
+        "thread_id": thread_id, "guild_id": "g-1", "parent_id": "f-1",
+        "name": f"post-{thread_id}", "type": 11, "owner_id": "u-1",
+        "archived": False, "locked": False, "archive_timestamp": None,
+        "message_count": message_count, "member_count": 1,
+    }
+
+
+def _archive_status(output) -> dict:
+    return json.loads((output / "current" / "manifest.json").read_text(encoding="utf-8"))
+
+
+def test_archive_forum_with_empty_thread_is_completed(tmp_path, monkeypatch):
+    db_path = tmp_path / "messages.db"
+    output = tmp_path / "archive"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    raw = complete_message()
+    raw["channel_id"] = "101"
+    raw["attachments"] = []
+    message = canonicalize_message(raw, {})
+    synced = {"history_complete": 1, "last_synced_at": "2026-07-29T01:02:00+00:00"}
+    with MessageDB(db_path) as db:
+        db.complete_forum_discovery(
+            "f-1", [_thread("101", 1), _thread("102", 0)], "2026-07-29T01:00:00+00:00"
+        )
+        db.upsert_messages_strict([message])
+        db.update_sync_state(
+            "101", "thread", history_before=message["msg_id"],
+            newest_message_id=message["msg_id"], **synced,
+        )
+        # What the full scan stores for a thread with no messages.
+        db.update_sync_state("102", "thread", newest_message_id=None, **synced)
+
+    result = CliRunner().invoke(cli, ["archive", "f-1", "-o", str(output), "--json"])
+
+    assert result.exit_code == 0, result.output
+    manifest = _archive_status(output)
+    assert manifest["checks"]["sync_complete"] is True
+    assert manifest["status"] == "completed"
+
+
+def test_archive_empty_channel_is_completed(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+    output = tmp_path / "archive"
+    with MessageDB() as db:
+        db.update_sync_state(
+            "c-empty", "channel", history_complete=1, newest_message_id=None,
+            last_synced_at="2026-07-29T01:02:00+00:00", last_error=None,
+        )
+
+    result = CliRunner().invoke(cli, ["archive", "c-empty", "-o", str(output), "--json"])
+
+    assert result.exit_code == 0, result.output
+    assert _archive_status(output)["status"] == "completed"
+
+
+def test_archive_scan_without_forward_boundary_stays_partial(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+    output = tmp_path / "archive"
+    raw = complete_message()
+    raw["attachments"] = []
+    message = canonicalize_message(raw, {})
+    with MessageDB() as db:
+        db.upsert_messages_strict([message])
+        # History reached its start, but the scan stopped before recording the newest ID.
+        db.update_sync_state(
+            message["channel_id"], "channel", history_complete=1, newest_message_id=None,
+            last_synced_at="2026-07-29T01:02:00+00:00", last_error=None,
+        )
+
+    result = CliRunner().invoke(
+        cli, ["archive", message["channel_id"], "-o", str(output), "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    manifest = _archive_status(output)
+    assert manifest["checks"]["sync_complete"] is False
+    assert manifest["status"] == "partial"
