@@ -112,11 +112,16 @@ def discord_group():
 discord_group.command_class = _ApiCommand
 
 
+# Announcement, public and private threads: a thread is stored under its own ID.
+_THREAD_CHANNEL_TYPES = {10, 11, 12}
+
+
 async def _fetch_channel_context(client, channel_id: str) -> dict[str, str | None]:
     """Resolve channel and guild names for a channel."""
     channel_name = None
     guild_name = None
     guild_id = None
+    thread_id = None
 
     with suppress(Exception):
         response = await client.get(f"/channels/{channel_id}")
@@ -124,6 +129,8 @@ async def _fetch_channel_context(client, channel_id: str) -> dict[str, str | Non
             data = response.json()
             channel_name = data.get("name")
             guild_id = data.get("guild_id")
+            if data.get("type") in _THREAD_CHANNEL_TYPES:
+                thread_id = str(data.get("id") or channel_id)
             if guild_id:
                 guild = await get_guild_info(client, guild_id)
                 if guild:
@@ -133,6 +140,7 @@ async def _fetch_channel_context(client, channel_id: str) -> dict[str, str | Non
         "channel_name": channel_name,
         "guild_name": guild_name,
         "guild_id": guild_id,
+        "thread_id": thread_id,
     }
 
 
@@ -143,8 +151,10 @@ def _annotate_messages(messages: list[dict], context: dict[str, str | None]) -> 
         msg["guild_name"] = context.get("guild_name")
         msg["channel_name"] = context.get("channel_name")
         for attachment in msg.get("attachment_records", []):
-            attachment["guild_id"] = context.get("guild_id")
-            attachment["thread_id"] = context.get("thread_id")
+            # Not every context knows the guild or the thread; keep what the record has.
+            for key in ("guild_id", "thread_id"):
+                if context.get(key) is not None:
+                    attachment[key] = context[key]
     return messages
 
 
@@ -890,8 +900,19 @@ def dc_forum_sync(
         async with get_client() as client:
             forum_data, threads = await discover_forum_threads(client, forum)
             discovered_at = datetime.now(timezone.utc).isoformat()
+            forum_guild_id = forum_data.get("guild_id")
+            guild = None
+            if forum_guild_id:
+                # The name is cosmetic: a rate limit here must not stop the sync.
+                with suppress(RateLimitError):
+                    guild = await get_guild_info(client, forum_guild_id)
+            guild_name = guild.get("name") if guild else None
             with MessageDB() as db:
                 db.complete_forum_discovery(forum, threads, discovered_at)
+                # Rows stored by earlier versions are not re-fetched; repair them in place.
+                db.fill_missing_attachment_thread_ids(forum)
+                if guild_name:
+                    db.fill_missing_guild_name(forum_guild_id, guild_name)
                 for thread in threads:
                     thread_id = thread["thread_id"]
                     try:
@@ -902,7 +923,7 @@ def dc_forum_sync(
                             target_kind="thread",
                             context={
                                 "guild_id": thread["guild_id"],
-                                "guild_name": None,
+                                "guild_name": guild_name,
                                 "channel_name": thread["name"],
                                 "thread_id": thread_id,
                             },
@@ -1062,7 +1083,10 @@ def dc_tail(
 @discord_group.command("sync-all")
 @click.option("-n", "--limit", default=5000, help="Max messages per channel")
 def dc_sync_all(limit: int):
-    """Sync ALL channels in the database."""
+    """Sync every text channel of every guild the account can see.
+
+    Channels are discovered from the Discord API, not from the local database.
+    """
 
     async def _run():
         with MessageDB() as db:
@@ -1100,9 +1124,8 @@ def dc_sync_all(limit: int):
                     last_id = db.get_last_msg_id(ch_id)
                     try:
                         messages = await fetch_messages(client, ch_id, limit=limit, after=last_id)
-                        for msg in messages:
-                            msg["guild_name"] = ch.get("guild_name")
-                            msg["channel_name"] = ch.get("channel_name")
+                        _annotate_messages(messages, ch)
+                        db.fill_missing_guild_id(ch_id, ch["guild_id"])
                         inserted = db.insert_batch(messages)
                         results[ch_name] = inserted
                         if inserted > 0:

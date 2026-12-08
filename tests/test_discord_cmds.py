@@ -309,8 +309,13 @@ def test_forum_cli_discovers_and_syncs_threads(tmp_path, monkeypatch):
         return [canonicalize_message(raw, {"channel_id": channel_id})]
 
     monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    async def fake_get_guild_info(client, guild_id):
+        assert guild_id == "g-1"
+        return {"id": guild_id, "name": "Dev"}
+
     monkeypatch.setattr(discord_cmds, "discover_forum_threads", fake_discover, raising=False)
     monkeypatch.setattr(discord_cmds, "fetch_messages", fake_fetch_messages)
+    monkeypatch.setattr(discord_cmds, "get_guild_info", fake_get_guild_info)
 
     runner = CliRunner()
     discovered = runner.invoke(cli, ["dc", "forum-posts", "f-1", "--json"])
@@ -324,6 +329,8 @@ def test_forum_cli_discovers_and_syncs_threads(tmp_path, monkeypatch):
         assert [item["thread_id"] for item in db.list_threads("f-1")] == ["101", "102"]
         assert db.count("101") == 1
         assert db.count("102") == 1
+        rows = db.get_latest(channel_id="101", limit=1) + db.get_latest(channel_id="102", limit=1)
+    assert [row["guild_name"] for row in rows] == ["Dev", "Dev"]
 
 
 def test_forum_sync_refresh_restarts_each_discovered_thread(tmp_path, monkeypatch):
@@ -359,8 +366,12 @@ def test_forum_sync_refresh_restarts_each_discovered_thread(tmp_path, monkeypatc
         }
 
     monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    async def fake_get_guild_info(client, guild_id):
+        return None
+
     monkeypatch.setattr(discord_cmds, "discover_forum_threads", fake_discover)
     monkeypatch.setattr(discord_cmds, "_sync_target_all", fake_sync_target_all)
+    monkeypatch.setattr(discord_cmds, "get_guild_info", fake_get_guild_info)
 
     result = CliRunner().invoke(
         cli, ["dc", "forum-sync", "f-1", "--refresh", "--json"]
@@ -569,9 +580,15 @@ def test_dc_sync_all_discovers_channels_from_api(tmp_path, monkeypatch):
             {"id": "f-1", "name": "forum", "type": 15, "position": 2},
         ]
 
+    with MessageDB() as db:  # a row an earlier sync-all stored without the guild
+        db.insert_batch([{
+            "msg_id": "100", "channel_id": "c-1", "content": "old",
+            "timestamp": datetime(2026, 3, 10, 4, 0, tzinfo=timezone.utc),
+        }])
+
     async def fake_fetch_messages(client, channel_id, *, limit, after=None, before=None):
         assert channel_id == "c-1"
-        assert after is None
+        assert after == "100"
         return [
             {
                 "msg_id": "101",
@@ -598,9 +615,10 @@ def test_dc_sync_all_discovers_channels_from_api(tmp_path, monkeypatch):
     with MessageDB() as db:
         stored = db.get_latest(channel_id="c-1", limit=10)
 
-    assert [msg["msg_id"] for msg in stored] == ["101"]
-    assert stored[0]["guild_name"] == "Dev"
-    assert stored[0]["channel_name"] == "general"
+    assert [msg["msg_id"] for msg in stored] == ["100", "101"]
+    assert [msg["guild_id"] for msg in stored] == ["g-1", "g-1"]
+    assert stored[1]["guild_name"] == "Dev"
+    assert stored[1]["channel_name"] == "general"
 
 
 def test_dc_tail_jsonl_emits_complete_machine_readable_snapshot(tmp_path, monkeypatch):
@@ -944,3 +962,134 @@ def test_dc_sync_accepts_stored_channel_name(seeded_db: MessageDB, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert seen == ["c-general"]
+
+
+class _ChannelLookupClient:
+    """Answers GET /channels/ID the way _fetch_channel_context reads it."""
+
+    def __init__(self, status_code: int, channel: dict | None = None):
+        self.status_code = status_code
+        self.channel = channel or {}
+
+    async def get(self, path):
+        lookup = self
+
+        class Response:
+            status_code = lookup.status_code
+
+            def json(self):
+                return lookup.channel
+
+        return Response()
+
+
+def _patch_thread_with_attachment(monkeypatch, lookup_client):
+    forum = {"id": "f-1", "guild_id": "g-1", "name": "showcase", "type": 15}
+    thread = {
+        "thread_id": "101", "guild_id": "g-1", "parent_id": "f-1",
+        "name": "post-101", "type": 11, "owner_id": "u-1",
+        "archived": False, "locked": False, "archive_timestamp": None,
+        "message_count": 1, "member_count": 1,
+    }
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield lookup_client
+
+    async def fake_discover(client, forum_id):
+        return forum, [thread]
+
+    async def fake_get_guild_info(client, guild_id):
+        return {"id": guild_id, "name": "Dev"}
+
+    async def fake_fetch_messages(client, channel_id, *, limit, after=None, before=None):
+        if after is not None or before is not None:
+            return []
+        raw = complete_message()
+        raw["channel_id"] = channel_id
+        return [canonicalize_message(raw, {"channel_id": channel_id})]
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    monkeypatch.setattr(discord_cmds, "discover_forum_threads", fake_discover)
+    monkeypatch.setattr(discord_cmds, "get_guild_info", fake_get_guild_info)
+    monkeypatch.setattr(discord_cmds, "fetch_messages", fake_fetch_messages)
+
+
+def test_dc_history_on_synced_thread_keeps_attachment_thread_id(tmp_path, monkeypatch):
+    db_path = tmp_path / "messages.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    # The channel lookup fails, so the re-fetch knows neither the thread nor the guild.
+    _patch_thread_with_attachment(monkeypatch, _ChannelLookupClient(403))
+    runner = CliRunner()
+    with MessageDB(db_path) as db:  # a row stored before forum-sync knew the guild name
+        db.insert_batch([{
+            "msg_id": "1", "channel_id": "101", "guild_id": "g-1", "content": "old",
+            "timestamp": datetime(2026, 3, 10, 5, 0, tzinfo=timezone.utc),
+        }])
+
+    synced = runner.invoke(cli, ["dc", "forum-sync", "f-1", "--json"])
+    refetched = runner.invoke(cli, ["dc", "history", "101", "-n", "10", "--json"])
+
+    assert synced.exit_code == 0, synced.output
+    assert refetched.exit_code == 0, refetched.output
+    with MessageDB(db_path) as db:
+        attachments = db.list_attachments(thread_ids=["101"])
+        rows = db.get_latest(channel_id="101", limit=10)
+    assert len(attachments) == 1
+    assert attachments[0]["guild_id"] == "1237629347674853482"
+    assert [row["guild_name"] for row in rows] == ["Dev", "Dev"]
+
+
+def test_forum_sync_repairs_rows_stored_without_thread_or_guild(tmp_path, monkeypatch):
+    db_path = tmp_path / "messages.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    _patch_thread_with_attachment(monkeypatch, _ChannelLookupClient(403))
+
+    async def rate_limited(client, guild_id):
+        raise client_module.RateLimitError("still limited")
+
+    runner = CliRunner()
+    assert runner.invoke(cli, ["dc", "forum-sync", "f-1", "--json"]).exit_code == 0
+    with MessageDB(db_path) as db:  # what an earlier version left behind
+        db.conn.execute("UPDATE attachments SET thread_id = NULL")
+        db.conn.execute("UPDATE messages SET guild_name = NULL")
+        db.conn.commit()
+
+    monkeypatch.setattr(discord_cmds, "get_guild_info", rate_limited)
+    limited = runner.invoke(cli, ["dc", "forum-sync", "f-1", "--json"])
+    with MessageDB(db_path) as db:
+        after_limited = [item["thread_id"] for item in db.list_attachments(channel_id="101")]
+    _patch_thread_with_attachment(monkeypatch, _ChannelLookupClient(403))
+    named = runner.invoke(cli, ["dc", "forum-sync", "f-1", "--json"])
+
+    assert limited.exit_code == 0, limited.output
+    assert after_limited == ["101"]
+    assert named.exit_code == 0, named.output
+    with MessageDB(db_path) as db:
+        assert db.get_latest(channel_id="101", limit=1)[0]["guild_name"] == "Dev"
+
+
+def test_dc_history_on_unsynced_thread_sets_attachment_thread_id(tmp_path, monkeypatch):
+    db_path = tmp_path / "messages.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    channel = {"id": "101", "name": "post-101", "type": 11, "guild_id": "g-1", "parent_id": "f-1"}
+    _patch_thread_with_attachment(monkeypatch, _ChannelLookupClient(200, channel))
+
+    result = CliRunner().invoke(cli, ["dc", "history", "101", "-n", "10", "--json"])
+
+    assert result.exit_code == 0, result.output
+    with MessageDB(db_path) as db:
+        assert [item["thread_id"] for item in db.list_attachments(channel_id="101")] == ["101"]
+
+
+def test_dc_history_on_plain_channel_leaves_attachment_thread_id_empty(tmp_path, monkeypatch):
+    db_path = tmp_path / "messages.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    channel = {"id": "55", "name": "general", "type": 0, "guild_id": "g-1"}
+    _patch_thread_with_attachment(monkeypatch, _ChannelLookupClient(200, channel))
+
+    result = CliRunner().invoke(cli, ["dc", "history", "55", "-n", "10", "--json"])
+
+    assert result.exit_code == 0, result.output
+    with MessageDB(db_path) as db:
+        assert [item["thread_id"] for item in db.list_attachments(channel_id="55")] == [None]

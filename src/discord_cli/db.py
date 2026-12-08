@@ -286,8 +286,14 @@ class MessageDB:
                 for column in columns
                 if column not in {"channel_id", "message_id", "attachment_id", "download_status"}
             ]
+            # Like message names: a re-fetch that lacks the guild or the thread
+            # must not erase a stored one.
+            keep_stored = {"guild_id", "thread_id"}
             assignments = ", ".join(
-                f"{column} = excluded.{column}" for column in update_columns
+                f"{column} = COALESCE(excluded.{column}, attachments.{column})"
+                if column in keep_stored
+                else f"{column} = excluded.{column}"
+                for column in update_columns
             )
             assignments += ", download_status = CASE "
             assignments += (
@@ -367,6 +373,35 @@ class MessageDB:
                        last_error = NULL""",
                 (forum_id, discovered_at),
             )
+
+    def fill_missing_guild_name(self, guild_id: str, guild_name: str) -> int:
+        """Name the stored rows of a guild that were written without its name."""
+        with self.conn:
+            cursor = self.conn.execute(
+                "UPDATE messages SET guild_name = ? WHERE guild_id = ? AND guild_name IS NULL",
+                (guild_name, guild_id),
+            )
+        return cursor.rowcount
+
+    def fill_missing_guild_id(self, channel_id: str, guild_id: str) -> int:
+        """Set the guild on the stored rows of a channel that were written without it."""
+        with self.conn:
+            cursor = self.conn.execute(
+                "UPDATE messages SET guild_id = ? WHERE channel_id = ? AND guild_id IS NULL",
+                (guild_id, channel_id),
+            )
+        return cursor.rowcount
+
+    def fill_missing_attachment_thread_ids(self, parent_id: str) -> int:
+        """Restore thread_id on attachments of a forum's threads; a thread is its own channel."""
+        with self.conn:
+            cursor = self.conn.execute(
+                """UPDATE attachments SET thread_id = channel_id
+                   WHERE thread_id IS NULL
+                     AND channel_id IN (SELECT thread_id FROM threads WHERE parent_id = ?)""",
+                (parent_id,),
+            )
+        return cursor.rowcount
 
     def list_threads(self, parent_id: str) -> list[dict]:
         rows = self.conn.execute(

@@ -71,7 +71,7 @@ discord dc diagnose <GUILD>  # Explain why a guild or its channels are not acces
 discord dc history <CHANNEL_ID> -n 1000   # Fetch history
 discord dc history <CHANNEL_ID> --all --refresh --json  # Lossless full rescan
 discord dc sync <CHANNEL_ID>              # Incremental sync
-discord dc sync-all                       # Sync all known channels
+discord dc sync-all                       # Sync every accessible text channel
 discord dc tail <CHANNEL_ID> -n 20        # Follow new messages live
 discord dc tail <CHANNEL_ID> -n 0 --jsonl # Stream new messages as JSON Lines
 discord dc search <GUILD> "keyword"       # Native Discord search
@@ -105,7 +105,7 @@ discord timeline --by hour               # Hourly granularity
 ### Data
 
 ```bash
-discord export <CHANNEL> -f json -o out.json   # Export
+discord export <CHANNEL> -f json -o out.json   # Export (rows under .data)
 discord archive <CHANNEL> -o archive --json    # Lossless atomic archive
 discord purge <CHANNEL> -y                     # Delete stored
 ```
