@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Add `forum-sync --refresh` to restart the history scan for every discovered public thread.
+
 ## 0.2.3
 
 - Add public-release readiness improvements for documentation, packaging, and CI.

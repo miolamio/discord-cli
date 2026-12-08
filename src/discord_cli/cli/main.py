@@ -8,6 +8,7 @@ from rich.table import Table
 
 from .data import data_group
 from .discord_cmds import discord_group
+from .archive import archive_command
 from ._output import emit_structured, error_payload, structured_output_options, success_payload
 from .query import query_group
 
@@ -218,6 +219,7 @@ def whoami(as_json: bool, as_yaml: bool):
 
 # Register sub-groups
 cli.add_command(discord_group, "dc")
+cli.add_command(archive_command)
 
 # Register top-level query commands
 for name, cmd in query_group.commands.items():

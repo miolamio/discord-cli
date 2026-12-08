@@ -1,14 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import json
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 from click.testing import CliRunner
 
 from discord_cli.cli import discord_cmds
 from discord_cli.cli.main import cli
+from discord_cli.attachments import DownloadResult
 from discord_cli.db import MessageDB
+from discord_cli.message_data import canonicalize_message
+from tests.fixtures.discord_messages import complete_message
 
 
 def test_tail_fetch_once_enriches_and_stores_messages(tmp_path, monkeypatch):
@@ -109,6 +115,438 @@ def test_dc_tail_once_prints_snapshot(seeded_db: MessageDB, monkeypatch):
     assert "Watching" not in result.output
 
 
+def test_dc_history_passes_before_boundary(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+    received = {}
+
+    class FakeResponse:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return {"id": "c-1", "name": "general", "guild_id": "g-1"}
+
+    class FakeClient:
+        async def get(self, path):
+            if path == "/channels/c-1":
+                return FakeResponse()
+            raise AssertionError(path)
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield FakeClient()
+
+    async def fake_get_guild_info(client, guild_id):
+        return {"id": guild_id, "name": "Dev"}
+
+    async def fake_fetch_messages(client, channel_id, *, limit, after=None, before=None):
+        received.update(channel_id=channel_id, limit=limit, after=after, before=before)
+        return []
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    monkeypatch.setattr(discord_cmds, "get_guild_info", fake_get_guild_info)
+    monkeypatch.setattr(discord_cmds, "fetch_messages", fake_fetch_messages)
+
+    result = CliRunner().invoke(
+        cli,
+        ["dc", "history", "c-1", "--before", "99", "-n", "25", "--json"],
+    )
+
+    assert result.exit_code == 0
+    assert received == {"channel_id": "c-1", "limit": 25, "after": None, "before": "99"}
+
+    received.clear()
+    result = CliRunner().invoke(cli, ["dc", "history", "c-1", "-n", "25", "--json"])
+
+    assert result.exit_code == 0
+    assert received == {"channel_id": "c-1", "limit": 25, "after": None, "before": None}
+
+
+def test_dc_history_preserves_embeds_and_downloads_attachments(tmp_path, monkeypatch):
+    db_path = tmp_path / "messages.db"
+    attachments_dir = tmp_path / "attachments"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    body = b"fixture-image"
+    raw = complete_message()
+    raw["attachments"][0]["size"] = len(body)
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield object()
+
+    async def fake_context(client, channel_id):
+        return {
+            "channel_name": "success",
+            "guild_name": "SolanaMevBot",
+            "guild_id": "1237629347674853482",
+        }
+
+    async def fake_fetch_messages(client, channel_id, *, limit, after=None, before=None):
+        return [canonicalize_message(raw, {"channel_id": channel_id})]
+
+    async def fake_download(attachment, destination_root):
+        path = (
+            Path(destination_root)
+            / attachment["channel_id"]
+            / attachment["message_id"]
+            / f'{attachment["attachment_id"]}-image.png'
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        return DownloadResult(
+            status="downloaded",
+            local_path=path,
+            downloaded_bytes=len(body),
+            sha256=hashlib.sha256(body).hexdigest(),
+        )
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    monkeypatch.setattr(discord_cmds, "_fetch_channel_context", fake_context)
+    monkeypatch.setattr(discord_cmds, "fetch_messages", fake_fetch_messages)
+    monkeypatch.setattr(discord_cmds, "download_attachment", fake_download, raising=False)
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "dc", "history", raw["channel_id"], "-n", "1",
+            "--attachments-dir", str(attachments_dir), "--json",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)
+    assert payload["data"]["attachments_downloaded"] == 1
+    with MessageDB(db_path) as db:
+        stored = db.get_latest(channel_id=raw["channel_id"], limit=1)[0]
+        attachment = db.list_attachments(channel_id=raw["channel_id"])[0]
+    assert json.loads(stored["raw_json"])["embeds"] == raw["embeds"]
+    assert attachment["download_status"] == "downloaded"
+    assert Path(attachment["local_path"]).read_bytes() == body
+
+
+def test_persist_messages_skips_verified_downloaded_attachment(tmp_path, monkeypatch):
+    body = b"fixture-image"
+    raw = complete_message()
+    raw["attachments"] = [raw["attachments"][0]]
+    message = canonicalize_message(raw, {})
+    calls = 0
+
+    async def fake_download(attachment, destination_root):
+        nonlocal calls
+        calls += 1
+        path = (
+            Path(destination_root)
+            / attachment["channel_id"]
+            / attachment["message_id"]
+            / f'{attachment["attachment_id"]}-image.png'
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        return DownloadResult(
+            status="downloaded",
+            local_path=path,
+            downloaded_bytes=len(body),
+            sha256=hashlib.sha256(body).hexdigest(),
+        )
+
+    monkeypatch.setattr(discord_cmds, "download_attachment", fake_download)
+
+    with MessageDB(tmp_path / "messages.db") as db:
+        first = asyncio.run(
+            discord_cmds._persist_messages(db, [message], attachments_dir=tmp_path)
+        )
+        second = asyncio.run(
+            discord_cmds._persist_messages(db, [message], attachments_dir=tmp_path)
+        )
+
+    assert first[1:] == (1, 0)
+    assert second[1:] == (0, 0)
+    assert calls == 1
+
+
+def test_forum_cli_discovers_and_syncs_threads(tmp_path, monkeypatch):
+    db_path = tmp_path / "messages.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    forum = {
+        "id": "f-1", "guild_id": "g-1", "name": "smb-tools", "type": 15
+    }
+    threads = [
+        {
+            "thread_id": "101", "guild_id": "g-1", "parent_id": "f-1",
+            "name": "post-101", "type": 11, "owner_id": "u-1",
+            "archived": False, "locked": False, "archive_timestamp": None,
+            "message_count": 1, "member_count": 1,
+        },
+        {
+            "thread_id": "102", "guild_id": "g-1", "parent_id": "f-1",
+            "name": "post-102", "type": 11, "owner_id": "u-2",
+            "archived": True, "locked": False,
+            "archive_timestamp": "2026-07-28T10:00:00+00:00",
+            "message_count": 1, "member_count": 1,
+        },
+    ]
+    sync_order = []
+    history_seen = set()
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield object()
+
+    async def fake_discover(client, forum_id):
+        assert forum_id == "f-1"
+        return forum, threads
+
+    async def fake_fetch_messages(client, channel_id, *, limit, after=None, before=None):
+        sync_order.append(channel_id)
+        if after is not None or before is not None or channel_id in history_seen:
+            return []
+        history_seen.add(channel_id)
+        raw = complete_message()
+        raw["id"] = channel_id
+        raw["channel_id"] = channel_id
+        raw["attachments"] = []
+        return [canonicalize_message(raw, {"channel_id": channel_id})]
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    monkeypatch.setattr(discord_cmds, "discover_forum_threads", fake_discover, raising=False)
+    monkeypatch.setattr(discord_cmds, "fetch_messages", fake_fetch_messages)
+
+    runner = CliRunner()
+    discovered = runner.invoke(cli, ["dc", "forum-posts", "f-1", "--json"])
+    synced = runner.invoke(cli, ["dc", "forum-sync", "f-1", "--json"])
+
+    assert discovered.exit_code == 0, discovered.output
+    assert [item["thread_id"] for item in json.loads(discovered.output)["data"]["threads"]] == ["101", "102"]
+    assert synced.exit_code == 0, synced.output
+    assert sync_order == ["101", "101", "101", "102", "102", "102"]
+    with MessageDB(db_path) as db:
+        assert [item["thread_id"] for item in db.list_threads("f-1")] == ["101", "102"]
+        assert db.count("101") == 1
+        assert db.count("102") == 1
+
+
+def test_forum_sync_refresh_restarts_each_discovered_thread(tmp_path, monkeypatch):
+    monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
+    forum = {
+        "id": "f-1", "guild_id": "g-1", "name": "smb-tools", "type": 15
+    }
+    threads = [
+        {
+            "thread_id": "101", "guild_id": "g-1", "parent_id": "f-1",
+            "name": "post-101", "type": 11, "owner_id": "u-1",
+            "archived": False, "locked": False, "archive_timestamp": None,
+            "message_count": 1, "member_count": 1,
+        },
+    ]
+    refresh_values = []
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield object()
+
+    async def fake_discover(client, forum_id):
+        assert forum_id == "f-1"
+        return forum, threads
+
+    async def fake_sync_target_all(
+        client, db, target_id, *, target_kind, context, attachments_dir, refresh=False
+    ):
+        refresh_values.append((target_id, refresh))
+        return {
+            "fetched_messages": 0,
+            "attachments_failed": 0,
+        }
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    monkeypatch.setattr(discord_cmds, "discover_forum_threads", fake_discover)
+    monkeypatch.setattr(discord_cmds, "_sync_target_all", fake_sync_target_all)
+
+    result = CliRunner().invoke(
+        cli, ["dc", "forum-sync", "f-1", "--refresh", "--json"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert refresh_values == [("101", True)]
+
+
+def test_dc_history_all_pages_until_both_boundaries_and_checkpoints(tmp_path, monkeypatch):
+    db_path = tmp_path / "messages.db"
+    monkeypatch.setenv("DB_PATH", str(db_path))
+    calls = []
+
+    @asynccontextmanager
+    async def fake_get_client():
+        yield object()
+
+    async def fake_context(client, channel_id):
+        return {"channel_name": "chinese", "guild_name": "SMB", "guild_id": "g-1"}
+
+    def message(message_id):
+        raw = complete_message()
+        raw["id"] = message_id
+        raw["channel_id"] = "c-1"
+        raw["attachments"] = []
+        return canonicalize_message(raw, {"channel_id": "c-1"})
+
+    async def fake_fetch_messages(client, channel_id, *, limit, after=None, before=None):
+        calls.append((limit, after, before))
+        if after is not None:
+            return []
+        if before is None:
+            return [message("201"), message("202")]
+        if before == "201":
+            return [message("101")]
+        if before == "101":
+            return []
+        raise AssertionError((after, before))
+
+    monkeypatch.setattr(discord_cmds, "get_client", fake_get_client)
+    monkeypatch.setattr(discord_cmds, "_fetch_channel_context", fake_context)
+    monkeypatch.setattr(discord_cmds, "fetch_messages", fake_fetch_messages)
+
+    result = CliRunner().invoke(cli, ["dc", "history", "c-1", "--all", "--json"])
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.output)["data"]
+    assert payload["fetched_messages"] == 3
+    assert payload["history_boundary_reached"] is True
+    assert payload["current_boundary_reached"] is True
+    assert calls == [
+        (100, None, None),
+        (100, None, "201"),
+        (100, None, "101"),
+        (100, "202", None),
+    ]
+    with MessageDB(db_path) as db:
+        assert db.count("c-1") == 3
+        state = db.get_sync_state("c-1")
+    assert state["history_complete"] == 1
+    assert state["history_before"] == "101"
+    assert state["newest_message_id"] == "202"
+
+
+def test_failed_attachment_recovery_refetches_message_and_updates_evidence(tmp_path, monkeypatch):
+    db_path = tmp_path / "messages.db"
+    attachments_dir = tmp_path / "attachments"
+    raw = complete_message()
+    raw["attachments"] = [raw["attachments"][0]]
+    message = canonicalize_message(raw, {})
+    body = b"converted-image"
+    refetched = []
+
+    async def fake_fetch_message_raw(client, channel_id, message_id):
+        refetched.append((channel_id, message_id))
+        return raw
+
+    async def fake_download(attachment, destination_root):
+        path = Path(destination_root) / channel_id / message_id / "attachment-image.png"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+        return DownloadResult(
+            status="downloaded",
+            local_path=path,
+            downloaded_bytes=len(body),
+            sha256=hashlib.sha256(body).hexdigest(),
+        )
+
+    channel_id = message["channel_id"]
+    message_id = message["msg_id"]
+    monkeypatch.setattr(discord_cmds, "fetch_message_raw", fake_fetch_message_raw, raising=False)
+    monkeypatch.setattr(discord_cmds, "download_attachment", fake_download)
+
+    with MessageDB(db_path) as db:
+        db.upsert_messages_strict([message])
+        record = db.list_attachments(channel_id=channel_id)[0]
+        db.update_attachment_download(
+            channel_id,
+            message_id,
+            record["attachment_id"],
+            status="failed",
+            local_path=None,
+            downloaded_bytes=None,
+            sha256=None,
+            attempted_at="2026-07-29T01:00:00+00:00",
+            error="http_status:403",
+        )
+        downloaded, failed = asyncio.run(
+            discord_cmds._recover_target_attachments(
+                object(),
+                db,
+                channel_id,
+                context={"channel_id": channel_id, "channel_name": "chinese"},
+                attachments_dir=attachments_dir,
+            )
+        )
+        updated = db.list_attachments(channel_id=channel_id)[0]
+
+    assert refetched == [(channel_id, message_id)]
+    assert (downloaded, failed) == (1, 0)
+    assert updated["download_status"] == "downloaded"
+    assert updated["downloaded_bytes"] == len(body)
+    assert updated["sha256"] == hashlib.sha256(body).hexdigest()
+
+
+def test_attachment_recovery_redownloads_corrupt_completed_file(tmp_path, monkeypatch):
+    db_path = tmp_path / "messages.db"
+    attachments_dir = tmp_path / "attachments"
+    raw = complete_message()
+    raw["attachments"] = [raw["attachments"][0]]
+    message = canonicalize_message(raw, {})
+    channel_id = message["channel_id"]
+    message_id = message["msg_id"]
+    attachment_id = message["attachment_records"][0]["attachment_id"]
+    stored_path = attachments_dir / channel_id / message_id / f"{attachment_id}-image.png"
+    stored_path.parent.mkdir(parents=True)
+    stored_path.write_bytes(b"corrupt")
+    replacement = b"replacement-image"
+    refetched = []
+
+    async def fake_fetch_message_raw(client, fetched_channel_id, fetched_message_id):
+        refetched.append((fetched_channel_id, fetched_message_id))
+        return raw
+
+    async def fake_download(attachment, destination_root):
+        stored_path.write_bytes(replacement)
+        return DownloadResult(
+            status="downloaded",
+            local_path=stored_path,
+            downloaded_bytes=len(replacement),
+            sha256=hashlib.sha256(replacement).hexdigest(),
+        )
+
+    monkeypatch.setattr(discord_cmds, "fetch_message_raw", fake_fetch_message_raw)
+    monkeypatch.setattr(discord_cmds, "download_attachment", fake_download)
+
+    with MessageDB(db_path) as db:
+        db.upsert_messages_strict([message])
+        db.update_attachment_download(
+            channel_id,
+            message_id,
+            attachment_id,
+            status="downloaded",
+            local_path=str(stored_path),
+            downloaded_bytes=len(b"original"),
+            sha256=hashlib.sha256(b"original").hexdigest(),
+            attempted_at="2026-07-29T01:00:00+00:00",
+            error=None,
+        )
+        downloaded, failed = asyncio.run(
+            discord_cmds._recover_target_attachments(
+                object(),
+                db,
+                channel_id,
+                context={"channel_id": channel_id, "channel_name": "chinese"},
+                attachments_dir=attachments_dir,
+            )
+        )
+        updated = db.list_attachments(channel_id=channel_id)[0]
+
+    assert refetched == [(channel_id, message_id)]
+    assert (downloaded, failed) == (1, 0)
+    assert updated["downloaded_bytes"] == len(replacement)
+    assert updated["sha256"] == hashlib.sha256(replacement).hexdigest()
+
+
 def test_dc_sync_all_discovers_channels_from_api(tmp_path, monkeypatch):
     monkeypatch.setenv("DB_PATH", str(tmp_path / "messages.db"))
 
@@ -125,7 +563,10 @@ def test_dc_sync_all_discovers_channels_from_api(tmp_path, monkeypatch):
 
     async def fake_list_channels(client, guild_id):
         assert guild_id == "g-1"
-        return [{"id": "c-1", "name": "general", "type": 0, "position": 1}]
+        return [
+            {"id": "c-1", "name": "general", "type": 0, "position": 1},
+            {"id": "f-1", "name": "forum", "type": 15, "position": 2},
+        ]
 
     async def fake_fetch_messages(client, channel_id, *, limit, after=None, before=None):
         assert channel_id == "c-1"

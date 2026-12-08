@@ -1,7 +1,10 @@
 """Discord subcommands — guilds, channels, history, sync, sync-all, search, members."""
 
 import asyncio
+import hashlib
 from contextlib import suppress
+from datetime import datetime, timezone
+from pathlib import Path
 
 import click
 from rich.console import Console
@@ -9,6 +12,8 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 from rich.table import Table
 
 from ..client import (
+    discover_forum_threads,
+    fetch_message_raw,
     fetch_messages,
     get_client,
     get_guild_info,
@@ -18,7 +23,9 @@ from ..client import (
     resolve_guild_id,
     search_guild_messages,
 )
-from ..db import MessageDB
+from ..attachments import download_attachment
+from ..db import MessageDB, WriteStats
+from ..message_data import canonicalize_message
 from ._output import emit_error, emit_structured, structured_output_options
 
 console = Console(stderr=True)
@@ -60,7 +67,302 @@ def _annotate_messages(messages: list[dict], context: dict[str, str | None]) -> 
         msg["guild_id"] = context.get("guild_id")
         msg["guild_name"] = context.get("guild_name")
         msg["channel_name"] = context.get("channel_name")
+        for attachment in msg.get("attachment_records", []):
+            attachment["guild_id"] = context.get("guild_id")
+            attachment["thread_id"] = context.get("thread_id")
     return messages
+
+
+def _attachment_file_is_valid(attachment: dict) -> bool:
+    path_value = attachment.get("local_path")
+    expected_sha256 = attachment.get("sha256")
+    if not path_value or not expected_sha256:
+        return False
+    path = Path(path_value)
+    if not path.is_file():
+        return False
+
+    digest = hashlib.sha256()
+    size = 0
+    try:
+        with path.open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                digest.update(chunk)
+                size += len(chunk)
+    except OSError:
+        return False
+    return (
+        size == attachment.get("downloaded_bytes")
+        and digest.hexdigest() == expected_sha256
+    )
+
+
+async def _persist_messages(
+    db: MessageDB,
+    messages: list[dict],
+    *,
+    attachments_dir: Path | None = None,
+) -> tuple[WriteStats, int, int]:
+    stats = db.upsert_messages_strict(messages)
+    downloaded = failed = 0
+    if attachments_dir is None:
+        return stats, downloaded, failed
+
+    for message in messages:
+        records = {
+            item["attachment_id"]: item
+            for item in message.get("attachment_records", [])
+        }
+        for download in message.get("attachment_downloads", []):
+            record = records[download["attachment_id"]]
+            existing = db.get_attachment(
+                message["channel_id"], message["msg_id"], download["attachment_id"]
+            )
+            if (
+                existing
+                and existing["download_status"] == "downloaded"
+                and _attachment_file_is_valid(existing)
+            ):
+                continue
+            result = await download_attachment(
+                {**record, **download},
+                attachments_dir,
+            )
+            attempted_at = datetime.now(timezone.utc).isoformat()
+            db.update_attachment_download(
+                record["channel_id"],
+                record["message_id"],
+                record["attachment_id"],
+                status=result.status,
+                local_path=str(result.local_path) if result.local_path else None,
+                downloaded_bytes=result.downloaded_bytes,
+                sha256=result.sha256,
+                attempted_at=attempted_at,
+                error=result.error,
+            )
+            if result.status == "downloaded":
+                downloaded += 1
+            else:
+                failed += 1
+    return stats, downloaded, failed
+
+
+async def _recover_target_attachments(
+    client,
+    db: MessageDB,
+    target_id: str,
+    *,
+    context: dict[str, str | None],
+    attachments_dir: Path,
+) -> tuple[int, int]:
+    pending = []
+    for attachment in db.list_attachments(channel_id=target_id):
+        if attachment["download_status"] == "downloaded":
+            path_value = attachment.get("local_path")
+            if _attachment_file_is_valid(attachment):
+                continue
+            db.update_attachment_download(
+                attachment["channel_id"],
+                attachment["message_id"],
+                attachment["attachment_id"],
+                status="failed",
+                local_path=path_value,
+                downloaded_bytes=attachment.get("downloaded_bytes"),
+                sha256=attachment.get("sha256"),
+                attempted_at=datetime.now(timezone.utc).isoformat(),
+                error="local_file_verification_failed",
+            )
+        pending.append(attachment)
+    by_message: dict[tuple[str, str], list[dict]] = {}
+    for attachment in pending:
+        key = (attachment["channel_id"], attachment["message_id"])
+        by_message.setdefault(key, []).append(attachment)
+
+    downloaded = failed = 0
+    for (channel_id, message_id), stored_attachments in by_message.items():
+        try:
+            raw = await fetch_message_raw(client, channel_id, message_id)
+            message = canonicalize_message(raw, {**context, "channel_id": channel_id})
+            _annotate_messages([message], context)
+            db.upsert_messages_strict([message])
+        except Exception as exc:
+            attempted_at = datetime.now(timezone.utc).isoformat()
+            for attachment in stored_attachments:
+                db.update_attachment_download(
+                    channel_id,
+                    message_id,
+                    attachment["attachment_id"],
+                    status="failed",
+                    local_path=None,
+                    downloaded_bytes=None,
+                    sha256=None,
+                    attempted_at=attempted_at,
+                    error=type(exc).__name__,
+                )
+                failed += 1
+            continue
+
+        downloads = {
+            item["attachment_id"]: item
+            for item in message.get("attachment_downloads", [])
+        }
+        records = {
+            item["attachment_id"]: item
+            for item in message.get("attachment_records", [])
+        }
+        for stored in stored_attachments:
+            attachment_id = stored["attachment_id"]
+            attempted_at = datetime.now(timezone.utc).isoformat()
+            if attachment_id not in downloads:
+                db.update_attachment_download(
+                    channel_id,
+                    message_id,
+                    attachment_id,
+                    status="missing",
+                    local_path=None,
+                    downloaded_bytes=None,
+                    sha256=None,
+                    attempted_at=attempted_at,
+                    error="attachment_missing",
+                )
+                failed += 1
+                continue
+
+            result = await download_attachment(
+                {**records[attachment_id], **downloads[attachment_id]},
+                attachments_dir,
+            )
+            db.update_attachment_download(
+                channel_id,
+                message_id,
+                attachment_id,
+                status=result.status,
+                local_path=str(result.local_path) if result.local_path else None,
+                downloaded_bytes=result.downloaded_bytes,
+                sha256=result.sha256,
+                attempted_at=attempted_at,
+                error=result.error,
+            )
+            if result.status == "downloaded":
+                downloaded += 1
+            else:
+                failed += 1
+    return downloaded, failed
+
+
+async def _sync_target_all(
+    client,
+    db: MessageDB,
+    target_id: str,
+    *,
+    target_kind: str,
+    context: dict[str, str | None],
+    attachments_dir: Path | None,
+    refresh: bool = False,
+) -> dict:
+    if refresh:
+        db.update_sync_state(
+            target_id,
+            target_kind,
+            history_before=None,
+            history_complete=0,
+            newest_message_id=None,
+            last_error=None,
+        )
+    state = db.get_sync_state(target_id)
+    before = state.get("history_before") if state else None
+    fetched = inserted = updated = unchanged = 0
+    downloaded = failed_attachments = 0
+    history_boundary = False
+
+    if attachments_dir is not None:
+        recovered, recovery_failures = await _recover_target_attachments(
+            client,
+            db,
+            target_id,
+            context=context,
+            attachments_dir=attachments_dir,
+        )
+        downloaded += recovered
+        failed_attachments += recovery_failures
+
+    while True:
+        messages = await fetch_messages(client, target_id, limit=100, before=before)
+        if not messages:
+            history_boundary = True
+            db.update_sync_state(
+                target_id,
+                target_kind,
+                history_before=before,
+                history_complete=1,
+                last_error=None,
+            )
+            break
+        _annotate_messages(messages, context)
+        stats, page_downloaded, page_failed = await _persist_messages(
+            db, messages, attachments_dir=attachments_dir
+        )
+        fetched += len(messages)
+        inserted += stats.inserted
+        updated += stats.updated
+        unchanged += stats.unchanged
+        downloaded += page_downloaded
+        failed_attachments += page_failed
+        next_before = messages[0]["msg_id"]
+        if next_before == before:
+            raise RuntimeError(f"history cursor did not advance for {target_id}")
+        before = next_before
+        db.update_sync_state(
+            target_id,
+            target_kind,
+            history_before=before,
+            history_complete=0,
+        )
+
+    newest = db.get_last_msg_id(target_id)
+    current_boundary = False
+    while True:
+        messages = await fetch_messages(client, target_id, limit=100, after=newest)
+        if not messages:
+            current_boundary = True
+            break
+        _annotate_messages(messages, context)
+        stats, page_downloaded, page_failed = await _persist_messages(
+            db, messages, attachments_dir=attachments_dir
+        )
+        fetched += len(messages)
+        inserted += stats.inserted
+        updated += stats.updated
+        unchanged += stats.unchanged
+        downloaded += page_downloaded
+        failed_attachments += page_failed
+        next_newest = messages[-1]["msg_id"]
+        if next_newest == newest:
+            raise RuntimeError(f"current cursor did not advance for {target_id}")
+        newest = next_newest
+
+    synced_at = datetime.now(timezone.utc).isoformat()
+    db.update_sync_state(
+        target_id,
+        target_kind,
+        history_before=before,
+        history_complete=int(history_boundary),
+        newest_message_id=newest,
+        last_synced_at=synced_at,
+        last_error=None if failed_attachments == 0 else "attachment_failed",
+    )
+    return {
+        "fetched_messages": fetched,
+        "inserted_messages": inserted,
+        "updated_messages": updated,
+        "unchanged_messages": unchanged,
+        "attachments_downloaded": downloaded,
+        "attachments_failed": failed_attachments,
+        "history_boundary_reached": history_boundary,
+        "current_boundary_reached": current_boundary,
+        "oldest_message_id": before,
+        "newest_message_id": newest,
+    }
 
 
 def _format_message(msg: dict, *, include_channel: bool = False) -> str:
@@ -157,11 +459,34 @@ def dc_channels(guild: str, as_json: bool, as_yaml: bool):
 @discord_group.command("history")
 @click.argument("channel")
 @click.option("-n", "--limit", default=1000, help="Max messages to fetch")
+@click.option("--before", help="Fetch messages older than this message ID")
+@click.option("--all", "fetch_all", is_flag=True, help="Fetch all history without a message cap")
+@click.option("--refresh", is_flag=True, help="Restart a complete history scan")
 @click.option("--guild-name", help="Guild name to store with messages")
 @click.option("--channel-name", help="Channel name to store with messages")
+@click.option(
+    "--attachments-dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    help="Download attachments under this directory",
+)
 @structured_output_options
-def dc_history(channel: str, limit: int, guild_name: str | None, channel_name: str | None, as_json: bool, as_yaml: bool):
+def dc_history(
+    channel: str,
+    limit: int,
+    before: str | None,
+    fetch_all: bool,
+    refresh: bool,
+    guild_name: str | None,
+    channel_name: str | None,
+    attachments_dir: Path | None,
+    as_json: bool,
+    as_yaml: bool,
+):
     """Fetch historical messages from CHANNEL (channel ID)."""
+    if fetch_all and before is not None:
+        raise click.UsageError("--all cannot be combined with --before")
+    if refresh and not fetch_all:
+        raise click.UsageError("--refresh requires --all")
 
     async def _run():
         with MessageDB() as db:
@@ -175,28 +500,174 @@ def dc_history(channel: str, limit: int, guild_name: str | None, channel_name: s
                 if guild_name:
                     context["guild_name"] = guild_name
 
-                with Progress(
-                    SpinnerColumn(),
-                    TextColumn("[progress.description]{task.description}"),
-                    console=console,
-                ) as progress:
-                    task = progress.add_task(
-                        f"Fetching messages from {context.get('channel_name') or channel}...",
-                        total=None,
+                if fetch_all:
+                    return await _sync_target_all(
+                        client,
+                        db,
+                        channel,
+                        target_kind="channel",
+                        context=context,
+                        attachments_dir=attachments_dir,
+                        refresh=refresh,
                     )
-                    messages = await fetch_messages(client, channel, limit=limit)
-                    progress.update(task, description=f"Fetched {len(messages)} messages")
+
+                if as_json or as_yaml:
+                    messages = await fetch_messages(
+                        client,
+                        channel,
+                        limit=limit,
+                        before=before,
+                    )
+                else:
+                    with Progress(
+                        SpinnerColumn(),
+                        TextColumn("[progress.description]{task.description}"),
+                        console=console,
+                    ) as progress:
+                        task = progress.add_task(
+                            f"Fetching messages from {context.get('channel_name') or channel}...",
+                            total=None,
+                        )
+                        messages = await fetch_messages(
+                            client,
+                            channel,
+                            limit=limit,
+                            before=before,
+                        )
+                        progress.update(
+                            task, description=f"Fetched {len(messages)} messages"
+                        )
 
                 _annotate_messages(messages, context)
 
-                inserted = db.insert_batch(messages)
-                return len(messages), inserted
+                stats, downloaded, failed = await _persist_messages(
+                    db, messages, attachments_dir=attachments_dir
+                )
+                return len(messages), stats, downloaded, failed
 
-    total, inserted = asyncio.run(_run())
-    payload = {"fetched": total, "stored": inserted}
+    result = asyncio.run(_run())
+    if fetch_all:
+        if emit_structured(result, as_json=as_json, as_yaml=as_yaml):
+            if result["attachments_failed"]:
+                raise SystemExit(1)
+            return
+        console.print(
+            f"Fetched {result['fetched_messages']} messages; "
+            f"history/current boundaries confirmed"
+        )
+        if result["attachments_failed"]:
+            raise SystemExit(1)
+        return
+
+    total, stats, downloaded, failed = result
+    payload = {
+        "fetched": total,
+        "stored": stats.inserted,
+        "inserted_messages": stats.inserted,
+        "updated_messages": stats.updated,
+        "unchanged_messages": stats.unchanged,
+        "attachments_downloaded": downloaded,
+        "attachments_failed": failed,
+    }
     if emit_structured(payload, as_json=as_json, as_yaml=as_yaml):
         return
-    console.print(f"\n[green]✓[/green] Fetched {total} messages, stored {inserted} new")
+    console.print(f"\n[green]✓[/green] Fetched {total} messages, stored {stats.inserted} new")
+
+
+@discord_group.command("forum-posts")
+@click.argument("forum")
+@structured_output_options
+def dc_forum_posts(forum: str, as_json: bool, as_yaml: bool):
+    """Discover active and archived public posts in a Forum."""
+
+    async def _run():
+        async with get_client() as client:
+            return await discover_forum_threads(client, forum)
+
+    forum_data, threads = asyncio.run(_run())
+    payload = {"forum": forum_data, "threads": threads, "count": len(threads)}
+    if emit_structured(payload, as_json=as_json, as_yaml=as_yaml):
+        return
+    console.print(f"{forum_data.get('name') or forum}: {len(threads)} posts")
+    for thread in threads:
+        console.print(f"  {thread['thread_id']}  {thread['name']}")
+
+
+@discord_group.command("forum-sync")
+@click.argument("forum")
+@click.option("--refresh", is_flag=True, help="Restart every discovered thread scan")
+@click.option(
+    "--attachments-dir",
+    type=click.Path(path_type=Path, file_okay=False),
+    help="Download attachments under this directory",
+)
+@structured_output_options
+def dc_forum_sync(
+    forum: str,
+    refresh: bool,
+    attachments_dir: Path | None,
+    as_json: bool,
+    as_yaml: bool,
+):
+    """Discover a Forum and serially sync each public thread."""
+
+    async def _run():
+        failures = []
+        completed = 0
+        fetched_total = 0
+        async with get_client() as client:
+            forum_data, threads = await discover_forum_threads(client, forum)
+            discovered_at = datetime.now(timezone.utc).isoformat()
+            with MessageDB() as db:
+                db.complete_forum_discovery(forum, threads, discovered_at)
+                for thread in threads:
+                    thread_id = thread["thread_id"]
+                    try:
+                        result = await _sync_target_all(
+                            client,
+                            db,
+                            thread_id,
+                            target_kind="thread",
+                            context={
+                                "guild_id": thread["guild_id"],
+                                "guild_name": None,
+                                "channel_name": thread["name"],
+                                "thread_id": thread_id,
+                            },
+                            attachments_dir=attachments_dir,
+                            refresh=refresh,
+                        )
+                        fetched_total += result["fetched_messages"]
+                        if result["attachments_failed"]:
+                            failures.append(
+                                {"thread_id": thread_id, "error": "attachment_failed"}
+                            )
+                        else:
+                            completed += 1
+                    except Exception as exc:
+                        error = type(exc).__name__
+                        db.update_sync_state(thread_id, "thread", last_error=error)
+                        failures.append({"thread_id": thread_id, "error": error})
+        return forum_data, threads, fetched_total, completed, failures
+
+    forum_data, threads, fetched_total, completed, failures = asyncio.run(_run())
+    payload = {
+        "forum": forum_data,
+        "discovered_threads": len(threads),
+        "completed_threads": completed,
+        "failed_threads": len(failures),
+        "fetched_messages": fetched_total,
+        "failures": failures,
+    }
+    if emit_structured(payload, as_json=as_json, as_yaml=as_yaml):
+        if failures:
+            raise SystemExit(1)
+        return
+    console.print(
+        f"Synced {completed}/{len(threads)} Forum threads, {fetched_total} messages"
+    )
+    if failures:
+        raise SystemExit(1)
 
 
 @discord_group.command("sync")
@@ -318,6 +789,8 @@ def dc_sync_all(limit: int):
                 for guild in guilds:
                     guild_channels = await list_channels(client, guild["id"])
                     for channel in guild_channels:
+                        if channel.get("type") == 15:
+                            continue
                         channels.append(
                             {
                                 "guild_id": guild["id"],
